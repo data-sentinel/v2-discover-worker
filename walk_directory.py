@@ -1,7 +1,7 @@
 # walk_directory.py - the 'directory' walk: the files on a share mounted for the workers
 #
-# Port of V1's file_system_generator, file_filter and OwnerResolver (ds_discover_worker.py), to 01 and
-# the rulings of 2026-46-80:
+# Port of V1's file_system_generator, file_filter and OwnerResolver (ds_discover_worker.py), to the
+# discovery specification and the architect's rulings (2026-46-80, 2026-47-01):
 #   key      the path below root_path with the name, no leading slash      hr/onboarding/2026/offer.docx
 #   path     '/' and the folder below root_path                            /hr/onboarding/2026   (root: /)
 #   source   empty: scan rebuilds the full path from root_path and key. Only a name that isn't UTF-8
@@ -10,7 +10,8 @@
 #   owners   the file's owner and group and its folder's owner, as V1 resolves them, LDAP left out
 #
 # Nothing is opened: folders are listed and entries stat'ed, so no file's access time moves. Links,
-# devices, sockets and pipes are not handed in. A folder the account may not enter is handed in as unlisted
+# devices, sockets and pipes are not handed in, nor the files an operating system leaves behind, whose folders
+# aren't walked either (ds_discover.left_out, architect 2026-49-106 §7: counted, never named). A folder the account may not enter is handed in as unlisted
 # at once; one that timed out or lost its connection is tried twice more first. Calls that touch the share run on a helper thread with a time limit, so a
 # share that stops answering can't hold the walk past a stop or past DS_DISCOVER_STATEMENT_SEC.
 import base64
@@ -31,8 +32,12 @@ import ds_connect_lib as dcl
 import ds_discover as dd
 
 PAGE = 500                          # entries read between two stop points
-PLACE_TRIES = 3                     # a folder that can't be listed: tried this many times in all
-PLACE_RETRY_DELAYS = (2.0, 5.0)     # seconds before the second and the third try
+FACTS_AT_ONCE = 16                  # a page's files have their facts read this many at a time: a share over a network
+                                    # answers each read in about a millisecond, and answers several at once as fast
+FACTS_SLICE_MIN = 2                 # a slice holds at least this many files, so a page of 4 or more is read in slices
+FACTS_SLOW_SEC = 0.0002             # facts read slower than this a file, on average, are read FACTS_AT_ONCE at a time;
+                                    # faster (a local disk: a few microseconds) they are read one by one, as a thread's
+                                    # hand-off would cost more than the read and take a processor from the database
 SMB_FSTYPES = {"cifs", "smb3", "smbfs"}
 SHARE_NOTE = "mounted share: os owner is the mount mapping, not the NTFS owner"
 # what another try can pass: a dropped connection, a busy share. A timeout too (ShareTimeout). Not a
@@ -357,11 +362,50 @@ def _open_folder(real, want_sid):
     return it, st, sid
 
 
-def _read_page(it, want_sid):
-    """Up to PAGE entries: (name, kind, FileStat or None, error or None, owner SID or None)."""
-    out = []
+_facts_pool = None
+_facts_pool_lock = threading.Lock()
+
+
+def _facts_executor():
+    global _facts_pool
+    with _facts_pool_lock:
+        if _facts_pool is None:
+            _facts_pool = ThreadPoolExecutor(FACTS_AT_ONCE, thread_name_prefix="ds-facts")
+        return _facts_pool
+
+
+def _facts(rows, want_sid):
+    """The facts of some of a page's files, in place: rows are [name, kind, st, err, sid, path] lists."""
+    for row in rows:
+        try:
+            row[2] = file_stat(row[5])
+        except FileNotFoundError:
+            row[1] = "gone"
+        except OSError as e:
+            row[3] = e
+        if want_sid and row[2] is not None:
+            row[4] = ntfs_owner_sid(row[5])
+
+
+class Pace(object):
+    """How fast the share answers a read of a file's facts, on average over the last page: one per walk thread."""
+    __slots__ = ("per_file",)
+
+    def __init__(self):
+        self.per_file = 0.0
+
+    @property
+    def slow(self):
+        return self.per_file >= FACTS_SLOW_SEC
+
+
+def _read_page(it, want_sid, pace=None):
+    """Up to PAGE entries: (name, kind, FileStat or None, error or None, owner SID or None). The entries are
+    listed first; then the files' facts are read, FACTS_AT_ONCE at a time when the share answers slowly (pace), and
+    the page keeps the listing's order."""
+    rows = []
     for entry in it:
-        st = err = sid = None
+        err = None
         try:
             if entry.is_symlink():
                 kind = "link"
@@ -375,19 +419,23 @@ def _read_page(it, want_sid):
             kind = "gone"
         except OSError as e:
             kind, err = "file", e
-        if kind == "file" and err is None:
-            try:
-                st = file_stat(entry.path)
-            except FileNotFoundError:
-                kind = "gone"
-            except OSError as e:
-                err = e
-            if want_sid and st is not None:
-                sid = ntfs_owner_sid(entry.path)
-        out.append((entry.name, kind, st, err, sid))
-        if len(out) >= PAGE:
+        rows.append([entry.name, kind, None, err, None, entry.path])
+        if len(rows) >= PAGE:
             break
-    return out
+    todo = [r for r in rows if r[1] == "file" and r[3] is None]
+    t0 = time.monotonic()
+    if len(todo) < 2 * FACTS_SLICE_MIN or pace is None or not pace.slow:
+        _facts(todo, want_sid)
+        if pace is not None and todo:
+            pace.per_file = (time.monotonic() - t0) / len(todo)
+    else:
+        n = min(FACTS_AT_ONCE, len(todo) // FACTS_SLICE_MIN)
+        size = -(-len(todo) // n)
+        pool = _facts_executor()
+        for f in [pool.submit(_facts, todo[i:i + size], want_sid) for i in range(0, len(todo), size)]:
+            f.result()
+        pace.per_file = (time.monotonic() - t0) * n / len(todo)      # what one read takes, the slices side by side
+    return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
 
 
 def _close(it):
@@ -433,13 +481,19 @@ class DirectoryWalker(dd.Walker):
         self.real_root = ctx.handle.client        # the library resolved it; built on the event loop, so no I/O on the share
         self.stored_root = str(getattr(ctx.handle, "root_path", None) or ctx.connection.get("root_path") or "")
         self.root_dev = None
-        self.include = []
         self.exclude = []
         self.types = ()
         self._local = threading.local()
         self._on_share = {}
 
     # ---- helpers
+    @property
+    def pace(self):
+        p = getattr(self._local, "pace", None)
+        if p is None:
+            p = self._local.pace = Pace()
+        return p
+
     @property
     def share(self):
         calls = getattr(self._local, "calls", None)
@@ -570,12 +624,15 @@ class DirectoryWalker(dd.Walker):
         self.exclude = sorted({r for r in (self.exclude_rel(p) for p in self._list_value(scope, "exclude_paths"))
                                if r is not None})
         includes = sorted({self.include_rel(p) for p in self._list_value(scope, "include_paths")}) or [""]
+        inside = [rel for rel in includes if any(dd.left_out(part, True) for part in rel.split("/") if part)]
+        if inside:                                          # an include path in a folder that is never walked
+            self.ctx.pass_over(len(inside))
+            includes = [rel for rel in includes if rel not in inside]
         # an include path inside another is walked with it
         kept = []
         for rel in includes:
             if not any(k == "" or rel == k or rel.startswith(k + "/") for k in kept):
                 kept.append(rel)
-        self.include = kept
         units = []
         for rel in kept:
             self.ctx.stop_point()
@@ -584,7 +641,9 @@ class DirectoryWalker(dd.Walker):
             units.append(FolderUnit(rel, deep=False))
             for name in self._subfolders_of_include(rel):
                 child = rel + "/" + name if rel else name
-                if not self.excluded(child):
+                if dd.left_out(name, True):
+                    self.ctx.pass_over()
+                elif not self.excluded(child):
                     units.append(FolderUnit(child, deep=True))
         return units
 
@@ -634,7 +693,7 @@ class DirectoryWalker(dd.Walker):
                 # a retry round: the source first (a share that went away is a release, not unlisted places),
                 # then the folders that failed, after a pause
                 self.check_source()
-                delay = PLACE_RETRY_DELAYS[min(rounds, len(PLACE_RETRY_DELAYS) - 1)]
+                delay = dd.PLACE_RETRY_DELAYS[min(rounds, len(dd.PLACE_RETRY_DELAYS) - 1)]
                 rounds += 1
                 dd.log.info(dd.kv(discover="place_retry", run=self.ctx.run_id, places=len(failed), round=rounds))
                 self.ctx.sleep(delay)
@@ -655,7 +714,7 @@ class DirectoryWalker(dd.Walker):
                     continue
                 n = tries.get(rel, 0) + 1
                 tries[rel] = n
-                if n < PLACE_TRIES:
+                if n < dd.PLACE_TRIES:
                     failed.append(rel)
                     continue
                 self.unlisted_folder(rel, e)
@@ -694,16 +753,21 @@ class DirectoryWalker(dd.Walker):
             folder_odd = is_odd(rel)
             path = "/" + shown(rel) if rel else "/"
             while True:
-                page = share.run(_read_page, it, want_sid)
+                page = share.run(_read_page, it, want_sid, self.pace)
                 if not page:
                     break
                 for name, kind, st, err, sid in page:
                     child = rel + "/" + name if rel else name
                     if kind == "dir":
-                        if deep and not self.excluded(child):
-                            subfolders.append(child)
+                        if deep:                # a shallow unit's subfolders are units of their own
+                            if dd.left_out(name, True):
+                                self.ctx.pass_over()
+                            elif not self.excluded(child):
+                                subfolders.append(child)
                     elif kind == "file":
-                        if self.type_ok(name) and not self.excluded(child):
+                        if dd.left_out(name, False):
+                            self.ctx.pass_over()
+                        elif self.type_ok(name) and not self.excluded(child):
                             self.ctx.emit(self.element(child, name, path, st, sid, want_sid, dir_owner,
                                                        folder_odd or is_odd(name)))
                 self.ctx.stop_point()

@@ -1,12 +1,12 @@
 # ds_discover.py - Data Sentinel discovery worker, Vantage (V2)
 #
 # Walks a data source and hands in what it finds, for one run's discovery queue at a time.
-# Built to WORKER-STANDARD 2026-46-06 (conductor 2026.47.3) and to the queue worker
-# contract (architect 2026-46-71), as architect 2026-47-29 changes it: the worker takes its work. An idle
-# worker asks the database for a queue of its type; nothing calls it. Signs in only through ds_connect_lib.
+# Built to the worker core standard 2026-48-37 with its changes 2026-49-105, on contract 2026.48.60.24
+# (db 2026-48-22) and connection library 2026.47.4. The worker takes its work: an idle worker asks the database
+# for a queue of its type; nothing calls it. Signs in only through ds_connect_lib.
 #
 # Layout of this file
-#   1  settings            one Settings class, read once; a value that can't be used exits 2
+#   1  settings            one Settings class, read once; a value that can't be used exits 2; the worker's report
 #   2  logs                one format; ids, codes and counts only
 #   3  reasons and health  code + params + one English sentence
 #   4  the database        two links, named-parameter calls, refusals matched on the HINT
@@ -22,14 +22,16 @@
 #__version__ = '2026.47.1'   # first hand-off: the service, the queue half, the hand-in, directory and postgres (steps 2-7)
 #__version__ = '2026.47.2'   # architect 2026-47-01 (unlisted schemas, birth times, no retry on permission denied, the run's count); settings read as the conductor reads them
 #__version__ = '2026.47.3'   # architect 2026-47-29: the worker takes its work (sys_post_partition_claim_next); no /run, no /stop
-__version__ = '2026.47.3'
+#__version__ = '2026.47.4'   # architect 2026-47-34: DS_POLL_SEC to 20, ask at once when a queue ends, asks on /status
+#__version__ = '2026.50.1'   # architect 2026-49-106: measured and cleaned; the standard 2026-48-37 + 2026-49-105 (the report, the heartbeat constant, a folder it can't use, a queue set aside); the files an operating system leaves behind
+__version__ = '2026.50.1'
 
 import asyncio
 import json
 import logging
 import os
+import platform
 import random
-import signal
 import ssl
 import sys
 import tempfile
@@ -46,7 +48,11 @@ import ds_connect_lib as dcl
 WORKER_TYPE = "discover"
 STAGE = "discover"
 
+STANDARD = "2026-49-105"     # the edition of the worker core standard this build follows (2026-48-37 and its changes)
 RENEW_SEC = 30               # the contract: renew every 30 seconds
+HEARTBEAT_SEC = 30           # the standard 2026-49-105 §2: a constant, not a setting
+FOLDER_RECHECK = (5, 15, 30) # a folder it can't use: checked again after these seconds, then every CONTRACT_SEC
+SET_ASIDE_AFTER = 3          # a complete or a release refused the same way this many times: the queue is set aside
 CONTRACT_SEC = 60            # the standard: contract checked every 60 seconds
 CONTRACT_AFTER_BREAK = (5, 15, 30)
 RECONNECT_MAX_SEC = 30
@@ -56,6 +62,7 @@ POLL_JITTER = 0.2            # each wait between asks varies by up to a fifth ei
 SIGTERM_GRACE_SEC = 30       # the standard: running work gets up to 30 seconds
 HANDIN_CALL_SEC = 180
 HANDIN_REFUSALS_MAX = 3      # an unknown refusal of a hand-in, three times running, is the worker's fault
+REPORT_MAX_CHARS = 64000     # the standard §18.2
 CHECKPOINT_MAX_CHARS = 8000
 
 log = logging.getLogger("ds_discover")
@@ -65,10 +72,11 @@ log = logging.getLogger("ds_discover")
 # 1. Settings
 # =====================================================================================
 class SettingsError(Exception):
-    def __init__(self, variable, why):
+    def __init__(self, variable, why, path=None):
         super().__init__(variable + ": " + why)
         self.variable = variable
         self.why = why
+        self.path = path            # the file or folder looked at, when the problem is one
 
 
 def _secret_text(path, name=None):
@@ -120,7 +128,7 @@ class Settings(object):
             return v
 
         # Who it is, and the repository database: the same names, defaults, secret files and checks as the
-        # conductor (WORKER-STANDARD; the conductor's Settings, 2026.47.3). An environment variable wins over
+        # conductor (the standard §4; the conductor's Settings). An environment variable wins over
         # the secret file; the files are looked for in DS_SECRETS_DIR.
         self.service = text("DS_SERVICE", "ds_discover")
         self.address = text("DS_SERVICE_EXTERNAL_HOST", self.service)
@@ -137,11 +145,11 @@ class Settings(object):
                     v = _secret_text(path, secret_name).strip()
                 except OSError as exc:
                     raise SettingsError(secret_name, "the secret file " + path + " can't be read ("
-                                        + type(exc).__name__ + ")")
+                                        + type(exc).__name__ + ")", path)
                 if v:
                     return v
             if default is None:
-                raise SettingsError(env_name, "not set, and there is no secret file " + path)
+                raise SettingsError(env_name, "not set, and there is no secret file " + path, path)
             return default
 
         self.db_host = repository("DS_DB_HOST", "repository_host")
@@ -153,14 +161,14 @@ class Settings(object):
         self.db_user = repository("DS_DB_USER", "repository_username", "sentinel_worker")
         self.db_password_file = text("DS_DB_PASSWORD_FILE", os.path.join(self.secrets_dir, "sentinel_worker_password"))
         if not os.path.isfile(self.db_password_file):
-            raise SettingsError("DS_DB_PASSWORD_FILE", "there is no file " + self.db_password_file)
+            raise SettingsError("DS_DB_PASSWORD_FILE", "there is no file " + self.db_password_file, self.db_password_file)
         try:
             read_database_password(self.db_password_file)
         except OSError as exc:
             raise SettingsError("DS_DB_PASSWORD_FILE", self.db_password_file + " can't be read ("
-                                + type(exc).__name__ + ")")
-        self.heartbeat_sec = integer("DS_HEARTBEAT_SEC", 30, 1, 110)    # online means a heartbeat under 2 minutes old
-        self.poll_sec = integer("DS_POLL_SEC", 5, 1, 60)    # an idle worker asks for its queue this often (2026-47-29)
+                                + type(exc).__name__ + ")", self.db_password_file)
+        # an idle worker asks for its queue this often: 1 to 20 (the standard §4)
+        self.poll_sec = integer("DS_POLL_SEC", 5, 1, 20)
 
         self.log_dir = text("DS_LOG_DIR", "/mnt/logs")
         self.log_level = (text("DS_LOG_LEVEL", "info") or "info").lower()
@@ -174,7 +182,7 @@ class Settings(object):
                 raise SettingsError("DS_FILE_ROOTS", "'" + r + "' is not an absolute path")
         self.ca_bundle = text("DS_CA_BUNDLE")
         if self.ca_bundle and not os.path.isfile(self.ca_bundle):
-            raise SettingsError("DS_CA_BUNDLE", "there is no file " + self.ca_bundle)
+            raise SettingsError("DS_CA_BUNDLE", "there is no file " + self.ca_bundle, self.ca_bundle)
         self.https_proxy = text("HTTPS_PROXY") or text("https_proxy")
         if self.https_proxy and "://" not in self.https_proxy:
             raise SettingsError("HTTPS_PROXY", "'" + self.https_proxy + "' is not a URL")
@@ -196,7 +204,7 @@ class Settings(object):
                 with open(self.owner_map_file, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
             except (OSError, ValueError):
-                raise SettingsError("OWNER_MAP_FILE", "can't be read as JSON")
+                raise SettingsError("OWNER_MAP_FILE", "can't be read as JSON", self.owner_map_file)
             if not isinstance(loaded, dict) or any(not isinstance(loaded.get(k, {}), dict)
                                                    for k in ("users", "groups", "sids")):
                 raise SettingsError("OWNER_MAP_FILE", "must be an object with users, groups and sids objects")
@@ -205,10 +213,10 @@ class Settings(object):
         self.host_group = text("HOST_GROUP", "/host/etc/group")
 
     def describe(self):
-        """The settings for the start line: no secret, the password file by its path only."""
+        """The settings for the start line: of the database, the host only (architect 2026-49-106, ruling on item 2);
+        the report says whether each of the others is set."""
         return ("service=" + self.service + " address=" + str(self.address) + " port=" + str(self.port)
-                + " db=" + str(self.db_host) + ":" + str(self.db_port) + "/" + str(self.db_name)
-                + " user=" + str(self.db_user) + " file_roots=" + str(len(self.file_roots))
+                + " db=" + str(self.db_host) + " file_roots=" + str(len(self.file_roots))
                 + " batch=" + str(self.batch) + " flush_sec=" + str(self.flush_sec)
                 + " threads=" + str(self.threads or "per_type") + " statement_sec=" + str(self.statement_sec)
                 + " buffer_max=" + str(self.buffer_max) + " ca_bundle=" + ("yes" if self.ca_bundle else "no")
@@ -248,6 +256,190 @@ def ca_file_for(settings):
     return path
 
 
+# -------------------------------------------------------------------------------------
+# The worker's report (the standard §18): what it was given and what it can do. One function builds it, from the
+# environment and the image alone, so it can be written before the settings are checked; the log's lines and the
+# check-in's document come from the same facts. Never a password, a key, a connection value or a customer's data.
+# -------------------------------------------------------------------------------------
+# Every setting this worker knows, in the report's fixed order: (name, kind, default). Kinds: value, path,
+# connection (shown as set or not, never its value), dir_write (a folder it writes to), dirs_read (file roots).
+SETTINGS_SPEC = (
+    ("DS_SERVICE", "value", "ds_discover"),
+    ("DS_SERVICE_EXTERNAL_HOST", "value", lambda env: (env.get("DS_SERVICE") or "").strip() or "ds_discover"),
+    ("DS_SERVICE_EXTERNAL_PORT", "value", "5600"),
+    ("DS_SECRETS_DIR", "path", "/run/secrets"),
+    ("DS_DB_HOST", "connection", "the secret file repository_host"),
+    ("DS_DB_PORT", "connection", "the secret file repository_port, else 5432"),
+    ("DS_DB_NAME", "connection", "the secret file repository_name, else data_sentinel"),
+    ("DS_DB_USER", "connection", "the secret file repository_username, else sentinel_worker"),
+    ("DS_DB_PASSWORD_FILE", "path", lambda env: os.path.join((env.get("DS_SECRETS_DIR") or "").strip() or "/run/secrets",
+                                                             "sentinel_worker_password")),
+    ("DS_POLL_SEC", "value", "5"),
+    ("DS_LOG_DIR", "dir_write", "/mnt/logs"),
+    ("DS_LOG_LEVEL", "value", "info"),
+    ("DS_FILE_ROOTS", "dirs_read", None),
+    ("DS_CA_BUNDLE", "path", None),
+    ("HTTPS_PROXY", "connection", None, ("https_proxy",)),
+    ("NO_PROXY", "connection", None, ("no_proxy",)),
+    ("DS_DISCOVER_BATCH", "value", "10000"),
+    ("DS_DISCOVER_FLUSH_SEC", "value", "300"),
+    ("DS_DISCOVER_THREADS", "value", "1 (each walk's own)"),
+    ("DS_DISCOVER_STATEMENT_SEC", "value", "60"),
+    ("DS_DISCOVER_BUFFER_MAX", "value", "50000"),
+    ("OWNER_MAP_FILE", "path", None),
+    ("HOST_PASSWD", "path", "/host/etc/passwd"),
+    ("HOST_GROUP", "path", "/host/etc/group"),
+)
+SECRET_FILES = ("repository_host", "repository_port", "repository_name", "repository_username")
+_DB_SECRET_FOR = {"DS_DB_HOST": "repository_host", "DS_DB_PORT": "repository_port", "DS_DB_NAME": "repository_name",
+                  "DS_DB_USER": "repository_username"}
+# why a type the code can walk isn't offered: ds_connect_lib's precheck code -> the report's code
+_WHY_NOT_OFFERED = {"roots_not_mounted": "no_file_roots", "checker_missing": "driver_missing"}
+
+
+def offered_types(file_roots):
+    """[{type, offered, why}] for every type this image has a walk for, in order. A type is offered when the library
+    can sign in to it here: its driver is in the image and, for a file share, DS_FILE_ROOTS is set (the standard §4).
+    The capabilities sent at check-in are the offered ones, from this same list (the standard §18.2)."""
+    out = []
+    for t in sorted(WALKERS):
+        try:
+            pre = dcl.precheck(t, file_roots=file_roots)
+        except Exception:
+            pre = None
+            why = "driver_missing"
+        else:
+            why = None if pre is None else _WHY_NOT_OFFERED.get(pre.code, pre.code)
+        out.append({"type": t, "offered": why is None, "why": why})
+    return out
+
+
+def walkable_types(file_roots):
+    return [r["type"] for r in offered_types(file_roots) if r["offered"]]
+
+
+def loaded_walks(file_roots):
+    """The report's 'loaded': each walk the image carries, of kind 'walk', and whether it can be used here."""
+    return [{"kind": "walk", "name": r["type"], "version": __version__, "count": None,
+             "ok": r["why"] != "driver_missing", "why": "driver_missing" if r["why"] == "driver_missing" else None}
+            for r in offered_types(file_roots)]
+
+
+def _file_state(path):
+    """found, not_found or unreadable: never the content, never its length."""
+    try:
+        with open(path, "rb"):
+            return "found"
+    except FileNotFoundError:
+        return "not_found"
+    except IsADirectoryError:
+        return "not_found"
+    except OSError:
+        return "unreadable" if os.path.exists(path) else "not_found"
+
+
+def _folder_state(path, needs):
+    """(exists, usable): usable is writable for a folder it writes to, readable for a file root."""
+    if not path or not os.path.isdir(path):
+        return False, False
+    mode = (os.W_OK | os.X_OK) if needs == "write" else (os.R_OK | os.X_OK)
+    return True, os.access(path, mode)
+
+
+def worker_report(env=None):
+    """(document, lines): the check-in's v_report, and the log's report lines (level, text), from the same facts."""
+    env = os.environ if env is None else env
+
+    def raw(name, aliases=()):
+        for n in (name,) + tuple(aliases):
+            v = env.get(n)
+            if v is not None and str(v).strip():
+                return str(v).strip()
+        return None
+
+    def q(v):
+        text = str(v)
+        return json.dumps(text) if (not text or any(c in text for c in ' \t|="\\') or not text.isprintable()) else text
+
+    def line(level, event, **fields):
+        lines.append((level, event + "".join(" %s=%s" % (k, q(v)) for k, v in fields.items())))
+
+    machine = platform.machine().lower()
+    secrets_dir = raw("DS_SECRETS_DIR") or "/run/secrets"
+    roots = [r for r in (p.strip() for p in (raw("DS_FILE_ROOTS") or "").split(":")) if r]
+    doc = {"standard": STANDARD,
+           "build": {"worker": __version__, "connect": dcl.__version__, "python": platform.python_version(),
+                     "platform": "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine),
+                     "uid": os.getuid(), "gid": os.getgid()},
+           "mode": None, "settings": [], "secrets": [], "folders": [], "reads": offered_types(roots),
+           "loaded": loaded_walks(roots), "unknown_settings": []}
+    lines = []
+    line("INFO", "startup_report", worker="discover", version=__version__, connect=dcl.__version__,
+         python=platform.python_version(), standard=STANDARD)
+    line("INFO", "startup_user", uid=os.getuid(), gid=os.getgid())                                     # 1
+    known, folders = set(), []
+    for item in SETTINGS_SPEC:                                                                         # 2
+        name, kind, default = item[0], item[1], item[2]
+        aliases = tuple(item[3]) if len(item) > 3 else ()
+        known.add(name)
+        value = raw(name, aliases)
+        if callable(default):
+            default = default(env)
+        if kind == "connection":
+            secret = _DB_SECRET_FOR.get(name)
+            if value is not None:
+                source = "set"
+            elif secret == "repository_host" and _file_state(os.path.join(secrets_dir, secret)) != "found":
+                source = "missing"
+            else:
+                source = "default"
+            doc["settings"].append({"name": name, "value": None, "from": source, "hidden": True})
+            line("INFO", "startup_setting", name=name, state="set" if value is not None else "not_set")
+            continue
+        doc["settings"].append({"name": name, "value": value if value is not None else default,
+                                "from": "set" if value is not None else "default"})
+        line("INFO", "startup_setting", name=name, state="set" if value is not None else "not_set",
+             value=value if value is not None else (default if default is not None else "none"))
+        if kind == "dir_write":
+            folders.append((name, value or default, "write"))
+        elif kind == "dirs_read":
+            for r in roots:
+                folders.append((name, r, "read"))
+    exists, usable = _folder_state(secrets_dir, "read")                                                # 3
+    line("INFO", "startup_secrets_folder", path=secrets_dir, exists="yes" if exists else "no",
+         can_look_in="yes" if usable else "no")
+    for name in SECRET_FILES:                                                                          # 4
+        st = _file_state(os.path.join(secrets_dir, name))
+        doc["secrets"].append({"name": name, "state": st})
+        line("INFO", "startup_secret_file", name=name, state=st)
+    pw = raw("DS_DB_PASSWORD_FILE") or os.path.join(secrets_dir, "sentinel_worker_password")           # 5
+    st = _file_state(pw)
+    doc["secrets"].append({"name": os.path.basename(pw), "state": st})
+    line("INFO" if st == "found" else "WARNING", "startup_password_file", path=pw, state=st)
+    for name, path, needs in folders:                                                                  # 6
+        exists, usable = _folder_state(path, needs)
+        doc["folders"].append({"setting": name, "path": path, "needs": needs, "exists": exists, "usable": usable})
+        fields = {"setting": name, "path": path, "exists": "yes" if exists else "no"}
+        fields["writable" if needs == "write" else "readable"] = "yes" if usable else "no"
+        line("INFO" if usable or (needs == "write" and not exists) else "WARNING", "startup_folder", **fields)
+    for r in doc["reads"]:
+        fields = {"type": r["type"], "offered": "yes" if r["offered"] else "no"}
+        if r["why"]:
+            fields["why"] = r["why"]
+        line("INFO", "startup_reads", **fields)
+    for item in doc["loaded"]:
+        fields = {"kind": item["kind"], "name": item["name"], "version": item["version"], "ok": "yes" if item["ok"] else "no"}
+        if item["why"]:
+            fields["why"] = item["why"]
+        line("INFO", "startup_loaded", **fields)
+    for name in sorted(k for k in env if k.startswith("DS_") and k not in known):                     # 7
+        doc["unknown_settings"].append(name)
+        line("WARNING", "startup_unknown_variable", name=name)
+    if len(json.dumps(doc)) > REPORT_MAX_CHARS:            # never in practice: the lists are this worker's own
+        doc["unknown_settings"] = doc["unknown_settings"][:20]
+    return doc, lines
+
+
 # =====================================================================================
 # 2. Logs
 # =====================================================================================
@@ -266,26 +458,67 @@ class _NoTraceback(logging.Formatter):
         return line.splitlines()[0] if line else line
 
 
+LOG_FORMAT = "%(asctime)s|%(levelname)s|%(message)s"
+
+
+def attach_log_file(settings):
+    """The log file in DS_LOG_DIR, when the folder is there. None when it is attached or the folder isn't there (the
+    log goes to stdout alone); {setting, step, path} when the folder is there and the file can't be written."""
+    root = logging.getLogger()
+    if any(isinstance(h, logging.FileHandler) for h in root.handlers):
+        return None
+    if not settings.log_dir or not os.path.isdir(settings.log_dir):
+        return None
+    try:
+        fh = logging.FileHandler(os.path.join(settings.log_dir, settings.service + ".log"), encoding="utf-8")
+    except OSError:
+        return {"setting": "DS_LOG_DIR", "step": "write", "path": settings.log_dir}
+    fh.setFormatter(_NoTraceback(LOG_FORMAT))
+    root.addHandler(fh)
+    return None
+
+
 def setup_logging(settings):
-    fmt = _NoTraceback("%(asctime)s|%(levelname)s|%(message)s")
+    """stdout always, and the log file when the folder can be used. Returns attach_log_file()'s problem."""
     root = logging.getLogger()
     for h in list(root.handlers):
         root.removeHandler(h)
+        h.close()
     out = logging.StreamHandler(sys.stdout)
-    out.setFormatter(fmt)
+    out.setFormatter(_NoTraceback(LOG_FORMAT))
     root.addHandler(out)
-    if settings.log_dir and os.path.isdir(settings.log_dir):
-        try:
-            fh = logging.FileHandler(os.path.join(settings.log_dir, settings.service + ".log"), encoding="utf-8")
-            fh.setFormatter(fmt)
-            root.addHandler(fh)
-        except OSError:
-            pass
+    problem = attach_log_file(settings)
     root.setLevel(logging.WARNING)
     log.setLevel(getattr(logging, settings.log_level.upper()))
     logging.getLogger("ds_connect_lib").setLevel(logging.WARNING)
     for name in ("quart", "uvicorn", "uvicorn.error", "uvicorn.access", "asyncpg", "hypercorn"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    return problem
+
+
+def write_report_lines(lines, env=None):
+    """The report, before the settings are checked (the standard §18.1): to stdout, and to the log file when
+    DS_LOG_DIR can be used. A logger of its own, so nothing else is set up yet."""
+    import re as _re
+    env = os.environ if env is None else env
+    rlog = logging.getLogger("ds_discover.report")
+    rlog.propagate = False
+    rlog.setLevel(logging.INFO)
+    handlers = [logging.StreamHandler(sys.stdout)]
+    service = (env.get("DS_SERVICE") or "").strip() or "ds_discover"
+    log_dir = (env.get("DS_LOG_DIR") or "").strip() or "/mnt/logs"
+    if _re.match(r"^[A-Za-z0-9_.-]{1,60}$", service) and os.path.isdir(log_dir):
+        try:
+            handlers.append(logging.FileHandler(os.path.join(log_dir, service + ".log"), encoding="utf-8"))
+        except OSError:
+            pass
+    for h in handlers:
+        h.setFormatter(_NoTraceback(LOG_FORMAT))
+        rlog.addHandler(h)
+    levels = {"INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
+    for level, text in lines:
+        rlog.log(levels[level], text)
+    return rlog, handlers
 
 
 def kv(**items):
@@ -309,7 +542,7 @@ def where(exc):
 # =====================================================================================
 # Each code is one English sentence, no full stop, 200 characters at most.
 REASONS = {
-    # the shared ones (03 section 6, directive section 7)
+    # the shared ones (the standard §13, and the hand-in's unlisted places)
     "unexpected": ("The worker failed unexpectedly: {reason}", ("reason",)),
     "place_unlisted": ("This place couldn't be listed: {reason}", ("reason",)),
     # this worker's own
@@ -326,7 +559,14 @@ HEALTH = {
     "starting": ("problem", "The worker is still starting", ()),
     "reconnecting": ("problem", "The worker is reconnecting to the database", ()),
     "stopping": ("problem", "The worker is stopping", ()),
+    "folder_unusable": ("problem", "The worker can't use the folder set by {setting}: the {step} step failed",
+                        ("setting", "step")),
+    "queue_set_aside": ("problem", "A queue of run {run_id} was set aside after the database refused it three times",
+                        ("run_id",)),
 }
+# the codes whose sentence is the standard's, word for word (2026-48-37 §7, and 2026-49-105 §5 for queue_set_aside)
+HEALTH_FROM_STANDARD = {"idle", "working", "winding_down", "contract_missing", "starting", "reconnecting", "stopping",
+                        "queue_set_aside"}
 
 
 # When each is used: for the JSON this worker keeps current and sends with each hand-off (codes_documents()).
@@ -353,13 +593,21 @@ HEALTH_WHEN = {
     "reconnecting": "the link to the database broke after check-in. Walks go on into the buffer, up to "
                     "DS_DISCOVER_BUFFER_MAX",
     "stopping": "SIGTERM: the status is stopping",
+    "folder_unusable": "DS_LOG_DIR is there and the worker can't write its log file in it (params: setting, step). "
+                       "No work is taken; checked again after 5, 15 and 30 seconds, then every 60, and ready again "
+                       "without a restart once it can be used. A log folder that isn't there is no problem: the log "
+                       "then goes to stdout alone",
+    "queue_set_aside": "a complete or a release refused the same way three times: the queue is let go of in the worker "
+                       "and not renewed. Not ready while the database still lists the queue as this worker's; read "
+                       "again every 60 seconds",
 }
 
 
 def codes_documents():
     """(health codes, reasons): this worker's own, as the JSON it sends with each hand-off."""
-    health = {"version": "discover " + __version__, "worker_type": WORKER_TYPE, "codes": [
-        {"key": k, "code": code, "text": t, "params": list(p), "when": HEALTH_WHEN[code]}
+    health = {"version": "discover " + __version__, "worker_type": WORKER_TYPE, "standard": STANDARD, "codes": [
+        {"key": k, "code": code, "text": t, "params": list(p), "when": HEALTH_WHEN[code],
+         "from": "standard" if code in HEALTH_FROM_STANDARD else "discover"}
         for code, (k, t, p) in HEALTH.items()]}
     reasons = {"version": "discover " + __version__,
                "note": "The reasons this worker sends: its own, below, and every code of ds_connect_lib's catalogue "
@@ -594,7 +842,9 @@ CONTRACT_JOB = {
     "sys_get_partitions_held": ("v_worker_id",),
     "sys_post_discovered_objects": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_objects"),
 }
-CONTRACT_OPTIONAL = {"sys_post_worker_heartbeat": ("v_health",)}
+CONTRACT_OPTIONAL = {"sys_post_worker_heartbeat": ("v_health",),
+                     "sys_post_worker_checkin": ("v_report",),                   # db 2026-48-22: the worker's report
+                     "sys_post_worker_report": ("v_worker_id", "v_report")}      # ... sent again when it changes
 
 _CONTRACT_SQL = """
 select p.proname, p.proargnames, p.proargmodes, p.pronargs, has_function_privilege(p.oid, 'EXECUTE') as can_run
@@ -607,7 +857,7 @@ async def check_contract(db):
     """(base_ok, job_ok, missing names, optional present). A name is 'fn', 'fn(v_param)' or 'fn (no execute)'."""
     wanted = dict(CONTRACT_BASE)
     wanted.update(CONTRACT_JOB)
-    rows = await db.fetch_catalog(_CONTRACT_SQL, list(wanted))
+    rows = await db.fetch_catalog(_CONTRACT_SQL, sorted(set(wanted) | set(CONTRACT_OPTIONAL)))
     found = {}
     for r in rows:
         names = list(r["proargnames"] or [])
@@ -665,6 +915,14 @@ class OutOfReach(Exception):
         super().__init__(code)
         self.code = code
         self.params = dict(params or {})
+
+
+class QueueSetAside(Exception):
+    """A complete or a release refused the same way SET_ASIDE_AFTER times (the standard §12)."""
+    def __init__(self, fn, hint):
+        super().__init__(fn)
+        self.fn = fn
+        self.hint = hint
 
 
 class FilterInvalid(Exception):
@@ -728,6 +986,10 @@ class WalkContext(object):
         if self._stop.wait(max(0.0, float(seconds))):
             raise WalkStopped()
 
+    def pass_over(self, n=1):
+        """Count files and folders the walk passed over by left_out(): counted, never named (§7)."""
+        self._handin.pass_over(n, getattr(self._tls, "unit", None))
+
     def emit(self, element):
         """Hand an element to the buffer. Parents before children: emit a container before what is in it."""
         for k in ("key", "name", "obj_type", "obj_subtype"):
@@ -745,6 +1007,10 @@ class WalkContext(object):
                 "created_at": None, "modified_at": None, "accessed_at": None, "owners": [],
                 "to_scan": False, "source": {}, "schema": None, "metadata": {},
                 "unlisted": {"under": under, "code": r["code"], "params": r["params"], "text": r["text"]}}
+
+
+PLACE_TRIES = 3                     # a place that can't be listed (a folder, a schema): tried this many times in all
+PLACE_RETRY_DELAYS = (2.0, 5.0)     # seconds before the second and the third try
 
 
 class Walker(object):
@@ -775,13 +1041,22 @@ def register(walker_cls):
     return walker_cls
 
 
-def walkable_types():
-    """The types this image can walk: a walker exists and the library can sign in to it here."""
-    try:
-        info = dcl.types()
-    except Exception:
-        info = {}
-    return sorted(t for t in WALKERS if t in info and info[t].available)
+# The files an operating system leaves behind (architect 2026-49-106 §7; Kevin, 9 December: "They add no value").
+# Never handed in on a file share, and the folders never walked into. No setting: every file walk asks this one
+# function, so the file families to come follow the same rule. $RECYCLE.BIN and .Trashes are not among them: they
+# hold real files that someone deleted. A zip's __MACOSX/ and ._ entries are scan's, not discovery's.
+LEFT_OUT_FILES = frozenset((".ds_store", "thumbs.db", "desktop.ini"))
+LEFT_OUT_FILE_PREFIXES = ("._", "~$")                  # AppleDouble files; the lock file Office writes while a document is open
+LEFT_OUT_FOLDERS = frozenset(("__macosx", ".spotlight-v100", ".fseventsd", "system volume information"))
+
+
+def left_out(name, folder):
+    """True for a file (folder=False) or a folder (folder=True) an operating system leaves behind. Names are compared
+    without case, as the shares that write them compare them."""
+    n = name.lower()
+    if folder:
+        return n in LEFT_OUT_FOLDERS
+    return n in LEFT_OUT_FILES or n.startswith(LEFT_OUT_FILE_PREFIXES)
 
 
 # =====================================================================================
@@ -793,7 +1068,7 @@ class HandIn(object):
     A batch is always the front of the buffer, so a parent emitted before its child is handed in
     in the same batch or an earlier one. A unit is finished when its end has been seen and its last
     element is in a stored batch; the checkpoint is the last unit before the first unfinished one,
-    with the number of elements the run has handed in up to it, so a resumed claim counts the run."""
+    with the elements, their bytes and the files passed over up to it, so a resumed claim counts the run."""
 
     def __init__(self, buffer_max, by, inherited_checkpoint=None):
         self.cv = threading.Condition()
@@ -817,6 +1092,14 @@ class HandIn(object):
         self.handed_in = 0              # stored by this claim
         self.base_handed_in = 0         # handed in up to the inherited checkpoint's mark, by earlier claims
         self.done_objects = 0           # elements of this claim's finished units
+        self.bytes = 0                  # the bytes of the elements this claim stored (architect 2026-49-106, item 3)
+        self.base_bytes = 0
+        self.unit_bytes = {}
+        self.done_bytes = 0
+        self.left_out = 0               # passed over outside any unit (a top folder, an include path): this attempt's
+        self.base_left_out = 0
+        self.unit_left_out = {}
+        self.done_left_out = 0
         self.last_activity = time.monotonic()
 
     # ---- set up
@@ -824,8 +1107,12 @@ class HandIn(object):
         with self.cv:
             self.units = list(units)
             self.skipped = skipped
-            n = self.inherited.get("handed_in") if skipped and isinstance(self.inherited, dict) else None
-            self.base_handed_in = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+            mark = self.inherited if skipped and isinstance(self.inherited, dict) else {}
+
+            def count(key):
+                n = mark.get(key)
+                return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+            self.base_handed_in, self.base_bytes, self.base_left_out = count("handed_in"), count("bytes"), count("left_out")
 
     # ---- walk threads
     def emit(self, element, unit_index):
@@ -840,10 +1127,20 @@ class HandIn(object):
             if unit_index is not None:
                 self.unit_last_seq[unit_index] = seq
                 self.unit_objects[unit_index] = self.unit_objects.get(unit_index, 0) + 1
+                b = element.get("bytes")
+                if b:
+                    self.unit_bytes[unit_index] = self.unit_bytes.get(unit_index, 0) + b
                 if "unlisted" in element:
                     self.unit_unlisted[unit_index] = self.unit_unlisted.get(unit_index, 0) + 1
             self.last_activity = time.monotonic()
             self.cv.notify_all()
+
+    def pass_over(self, n, unit_index):
+        with self.cv:
+            if unit_index is None:
+                self.left_out += n
+            else:
+                self.unit_left_out[unit_index] = self.unit_left_out.get(unit_index, 0) + n
 
     def unit_end(self, unit_index):
         with self.cv:
@@ -866,7 +1163,7 @@ class HandIn(object):
     def mark_stored(self, through_seq, count):
         with self.cv:
             while self.items and self.items[0][0] <= through_seq:
-                self.items.popleft()
+                self.bytes += self.items.popleft()[1].get("bytes") or 0
             self.stored_through = max(self.stored_through, through_seq)
             self.handed_in += count
             self.last_activity = time.monotonic()
@@ -881,9 +1178,13 @@ class HandIn(object):
             self.low_water += 1
             self.ticked.append(i)
             self.done_objects += self.unit_objects.get(i, 0)
+            self.done_bytes += self.unit_bytes.get(i, 0)
+            self.done_left_out += self.unit_left_out.get(i, 0)
         if self.low_water > 0:
             self.checkpoint = {"v": 1, "by": self.by, "done_through": self.units[self.low_water - 1].id,
-                               "handed_in": self.base_handed_in + self.done_objects}
+                               "handed_in": self.base_handed_in + self.done_objects,
+                               "bytes": self.base_bytes + self.done_bytes,
+                               "left_out": self.base_left_out + self.done_left_out}
 
     def take_ticked(self):
         with self.cv:
@@ -911,10 +1212,13 @@ class HandIn(object):
             self.cv.notify_all()
 
     def counts(self):
+        """The queue's progress, and at the end its summary: units are how far the walk has got; bytes is the sum
+        over the elements handed in; left_out counts the files and folders passed over by left_out()."""
         with self.cv:
             total = self.skipped + len(self.units)
             return {"units_total": total, "units_done": self.skipped + self.low_water,
-                    "handed_in": self.base_handed_in + self.handed_in}
+                    "handed_in": self.base_handed_in + self.handed_in, "bytes": self.base_bytes + self.bytes,
+                    "left_out": self.left_out + self.base_left_out + sum(self.unit_left_out.values())}
 
     def all_finished(self):
         with self.cv:
@@ -936,14 +1240,15 @@ def resume_skip(units, checkpoint, by):
 # =====================================================================================
 # 8. The claim: one queue, from claim to complete or release
 # =====================================================================================
-FILTER_KEYS = ("scope_snapshot",)      # the run block as built (architect 2026-47-01)
+FILTER_KEYS = ("scope_snapshot",)      # the claim's run block, as DB-70 builds it
 _STOP_RANK = {"sigterm": 1, "paused": 2, "stopped": 3, "cancelled": 4, "lost": 9}
 
 
 class Claim(object):
 
-    def __init__(self, svc, run_id, stage, partition_id, attempt, run_block):
+    def __init__(self, svc, run_id, stage, partition_id, attempt, run_block, resumed=False):
         self.svc = svc
+        self.resumed = resumed          # held from before: one renewal at once (the standard §8)
         self.run_id = int(run_id)
         self.stage = stage
         self.partition_id = int(partition_id)
@@ -1051,7 +1356,7 @@ class Claim(object):
             return ans
 
     async def _renew_loop(self):
-        wait = RENEW_SEC
+        wait = 0 if self.resumed else RENEW_SEC
         while not self.lost and not self._finished:
             try:
                 await asyncio.wait_for(self.renew_wake.wait(), wait)
@@ -1198,8 +1503,7 @@ class Claim(object):
         self.stop_event.set()
 
     def filter_snapshot(self):
-        """The estate's filter from the claim's run block, or None when the block carries none. 01 names it
-        scope_snapshot; the conductor's stand-in (2026.47.3) names it filter. The as-built decides; both are read."""
+        """The estate's filter from the claim's run block (scope_snapshot), or None when the block carries none."""
         for name in FILTER_KEYS:
             if name in self.run_block:
                 v = self.run_block[name]
@@ -1258,6 +1562,9 @@ class Claim(object):
             await self._work()
         except NotService:
             self.svc.fatal("not_service")
+        except QueueSetAside as e:
+            self._finished = True
+            self.svc.set_queue_aside(self, e)
         except Exception as e:
             log.error(kv(discover="claim_failed", run=self.run_id, where=where(e)))
         finally:
@@ -1269,6 +1576,7 @@ class Claim(object):
             if self.svc.claim is self:
                 self.svc.claim = None
             self.svc.wake()
+            self.svc._ask_now.set()          # its next queue shouldn't wait a poll period (architect 2026-47-34)
 
     async def _work(self):
         source_type = str(self._run_value("source_type") or "")
@@ -1353,8 +1661,10 @@ class Claim(object):
 
     async def _until_answered(self, fn, **params):
         """A final call (complete, release): tried until it has an answer, the claim is lost, or SIGTERM's
-        time is up. Its outcome decides nothing locally beyond letting go."""
+        time is up. A refusal is tried again; refused the same way SET_ASIDE_AFTER times, the queue is set
+        aside (QueueSetAside) instead of looping (the standard §12)."""
         backoff = 1.0
+        refused = {}
         while not self.lost:
             try:
                 return await self.svc.db.call(fn, **params)
@@ -1363,6 +1673,13 @@ class Claim(object):
                     return None
                 await self._wait_or_reconnected(backoff)
                 backoff = min(backoff * 2, RECONNECT_MAX_SEC)
+            except DbRefusal as r:
+                key = r.hint or r.sqlstate or "-"
+                refused[key] = refused.get(key, 0) + 1
+                log.error(kv(discover="final_refused", run=self.run_id, call=fn, hint=key, times=refused[key]))
+                if refused[key] >= SET_ASIDE_AFTER:
+                    raise QueueSetAside(fn, key)
+                await asyncio.sleep(refused[key] * 2)
         return None
 
     async def _finish_release(self, outcome, why):
@@ -1391,7 +1708,7 @@ class Claim(object):
                 return
             if ans.get("done"):
                 log.info(kv(discover="completed", run=self.run_id, handed_in=summary["handed_in"],
-                            units=summary["units_total"]))
+                            units=summary["units_total"], bytes=summary["bytes"], left_out=summary["left_out"]))
                 return
             if ans.get("why") == "not_held":
                 self.mark_lost("not_held")
@@ -1440,7 +1757,6 @@ class Service(object):
         self.db.on_contract_broken = self._contract_dirty
         self.worker_id = None
         self.status_word = "starting"
-        self.step = "starting"
         self.contract = {"base": False, "job": False, "missing": [], "optional": set(), "checked_at": None}
         self.claim = None
         self.claim_lock = asyncio.Lock()
@@ -1460,15 +1776,24 @@ class Service(object):
         self._reconcile_due = None      # set when what it holds must be read again (a lost answer, worker_busy)
         self._ask_task = None
         self._asking = False            # the contract check has passed since the link last came up
+        self._ask_now = asyncio.Event() # a queue just ended: ask at once, not at the next poll (2026-47-34)
         self.last_ask = None
-        self._broke_at = None
+        self.asks = 0                   # asks made since it started, for /status (the standard 2026-49-105 §5)
+        self.set_aside = None           # {run_id, stage, partition_id, attempt} of a queue set aside (the standard §12)
+        self._set_aside_due = 0.0
+        self.folder_problem = None      # {setting, step, path}: a folder it writes to and can't use (the standard §20)
+        self._folder_checks = []
+        self._folder_due = 0.0
+        self.report_sent = None         # the report as the database last had it
+        self._db_down_class = None      # why the last connect failed, logged once until it changes
         self._exit_hook = None
 
     # ---- state
     @property
     def ready(self):
         return (self.db.connected and self.worker_id is not None and self.contract["job"]
-                and not self.stopping and self.fatal_reason is None)
+                and not self.stopping and self.fatal_reason is None
+                and self.folder_problem is None and self.set_aside is None)
 
     def ready_step(self):
         if self.stopping:
@@ -1479,6 +1804,10 @@ class Service(object):
             return "contract_missing" if self.contract["checked_at"] else "checking_contract"
         if self.worker_id is None:
             return "checking_in"
+        if self.folder_problem is not None:
+            return "folder_unusable"
+        if self.set_aside is not None:
+            return "queue_set_aside"
         return "ready"
 
     def health(self):
@@ -1490,6 +1819,10 @@ class Service(object):
             problem = health_item("contract_missing", {"missing": self.contract["missing"]})
         elif self.worker_id is not None and not self.db.connected:
             problem = health_item("reconnecting")
+        elif self.folder_problem is not None:
+            problem = health_item("folder_unusable", self.folder_problem)
+        elif self.set_aside is not None:
+            problem = health_item("queue_set_aside", {"run_id": self.set_aside["run_id"]})
         else:
             problem = health_item("starting")
         c = self.claim
@@ -1508,8 +1841,9 @@ class Service(object):
             "worker": {"name": self.s.service, "id": self.worker_id, "version": __version__,
                        "connect_lib": dcl.__version__, "status": self.status_word,
                        "started_at": self.started_at.isoformat(), "step": self.ready_step(),
-                       "types": walkable_types()},
-            "database": {"connected": self.db.connected, "listening": False, "lock": None, "last_ask": self.last_ask,
+                       "types": walkable_types(self.s.file_roots)},
+            "asks": self.asks, "last_ask": self.last_ask, "set_aside": self.set_aside,
+            "database": {"connected": self.db.connected, "listening": False, "lock": None,
                          "contract": {"ok": self.contract["job"], "missing": self.contract["missing"]},
                          "last_heartbeat": self.last_heartbeat, "health_sent": self.health_sent},
             "queue": self.claim.block() if self.claim else None,
@@ -1517,7 +1851,12 @@ class Service(object):
         }
 
     def capabilities(self):
-        return {"discover": {"types": walkable_types()}}
+        """Generated from code, and from the same list as the report's reads (the standard §6, §18.2)."""
+        return {"discover": {"types": walkable_types(self.s.file_roots)}}
+
+    def report(self):
+        doc, _lines = worker_report()
+        return doc
 
     def version(self):
         return __version__ + " (connect " + dcl.__version__ + ")"
@@ -1552,14 +1891,18 @@ class Service(object):
             try:
                 if not self.db.connected:
                     self._asking = False
-                    self.step = "connecting" if first else "reconnecting"
                     try:
                         await self.db.connect()
-                    except DbGone:
+                    except DbGone as e:
+                        why = str(e) or "DbGone"
+                        if why != self._db_down_class:          # once, and again when the cause changes
+                            self._db_down_class = why
+                            log.warning(kv(discover="db_connect_failed", why=why, retry_max_sec=RECONNECT_MAX_SEC))
                         await self._sleep(backoff)
                         backoff = min(backoff * 2, RECONNECT_MAX_SEC)
                         continue
                     backoff = 1.0
+                    self._db_down_class = None
                     log.info(kv(discover="db_connected", first=str(first).lower()))
                     if not first:
                         now = time.monotonic()
@@ -1582,6 +1925,12 @@ class Service(object):
                         and self.worker_id is not None and self.claim is None and not self.stopping):
                     await self._reconcile()
                     self._reconcile_due = None      # only once read: a link that broke meanwhile reads it again
+                if self.folder_problem is not None and now >= self._folder_due:
+                    await self._check_folders()
+                if (self.set_aside is not None and now >= self._set_aside_due and self.contract["job"]
+                        and self.worker_id is not None and not self.stopping):
+                    self._set_aside_due = now + CONTRACT_SEC
+                    await self._reconcile()          # clears it once the database no longer lists the queue as its
             except NotService:
                 self.fatal("not_service")
                 return
@@ -1613,8 +1962,11 @@ class Service(object):
         self._contract_due = time.monotonic() + CONTRACT_SEC
         base, job, missing, optional = await check_contract(self.db)
         changed = missing != self.contract["missing"] or self.contract["checked_at"] is None
+        became_whole = job and not self.contract["job"] and self.contract["checked_at"] is not None
         self.contract.update(base=base, job=job, missing=missing, optional=optional,
                              checked_at=datetime.now(timezone.utc).isoformat())
+        if became_whole and self.worker_id is not None:
+            self._reconcile_due = 0.0       # the job is whole now: read what it holds, then take work, no restart
         self._asking = bool(job)
         if changed:
             if missing:
@@ -1623,15 +1975,78 @@ class Service(object):
                 log.info(kv(discover="contract_ok"))
 
     async def _checkin(self):
-        ans = await self.db.call("sys_post_worker_checkin", v_worker_type=WORKER_TYPE, v_worker_name=self.s.service,
-                                 v_worker_version=self.version(), v_address=self.s.address, v_port=self.s.port,
-                                 v_capabilities=self.capabilities())
+        """On the two base calls alone (the standard 2026-49-105 §3), with the worker's report when the database
+        takes one. A report it can't read doesn't refuse the check-in: the answer says so, and the worker carries on."""
+        params = dict(v_worker_type=WORKER_TYPE, v_worker_name=self.s.service, v_worker_version=self.version(),
+                      v_address=self.s.address, v_port=self.s.port, v_capabilities=self.capabilities())
+        doc = None
+        if "sys_post_worker_checkin.v_report" in self.contract["optional"]:
+            doc = self.report()
+            params["v_report"] = doc
+        ans = await self.db.call("sys_post_worker_checkin", **params)
         self.worker_id = int(ans["worker_id"])
-        log.info(kv(discover="checked_in", worker_id=self.worker_id, types=",".join(walkable_types()) or "-"))
+        self.report_sent = doc if (ans or {}).get("report") == "stored" else None
+        log.info(kv(discover="checked_in", worker_id=self.worker_id,
+                    types=",".join(walkable_types(self.s.file_roots)) or "-",
+                    report=(ans or {}).get("report") or "-", report_problem=(ans or {}).get("report_problem") or "-"))
         self._heartbeat_due = 0.0
 
+    async def send_report(self):
+        """The report again, when something in it changed while the worker runs (a folder became usable)."""
+        if self.worker_id is None:
+            return
+        opt = self.contract["optional"]
+        if "sys_post_worker_report.v_worker_id" not in opt or "sys_post_worker_report.v_report" not in opt:
+            return
+        doc = self.report()
+        if doc == self.report_sent:
+            return
+        try:
+            await self.db.call("sys_post_worker_report", v_worker_id=self.worker_id, v_report=doc)
+            self.report_sent = doc
+            log.info(kv(discover="report_sent"))
+        except DbRefusal as r:
+            log.error(kv(discover="report_refused", hint=r.hint or r.sqlstate or "-"))
+
+    # ---- a folder it writes to (the standard §20): the log folder
+    def note_folder(self, problem):
+        """At start, or after a check: a problem {setting, step, path}, or None when the folder can be used."""
+        now = time.monotonic()
+        if problem is not None:
+            if self.folder_problem is None:
+                log.error(kv(discover="folder_unusable", setting=problem["setting"], step=problem["step"])
+                          + " path=" + problem["path"] + " takes_work=false")
+                self._folder_checks = [now + d for d in FOLDER_RECHECK]
+            self.folder_problem = {"setting": problem["setting"], "step": problem["step"], "path": problem["path"]}
+            self._folder_due = self._folder_checks.pop(0) if self._folder_checks else now + CONTRACT_SEC
+            return False
+        if self.folder_problem is not None:
+            log.info(kv(discover="folder_usable", setting=self.folder_problem["setting"]))
+        self.folder_problem = None
+        return True
+
+    async def _check_folders(self):
+        if self.note_folder(attach_log_file(self.s)):
+            self._heartbeat_due = 0.0
+            await self.send_report()
+
+    def set_queue_aside(self, claim, exc):
+        """Refused three times the same way: the queue is let go of here, not renewed, and not taken up again while
+        the database still lists it as this worker's. The worker isn't ready meanwhile, and says why."""
+        self.set_aside = {"run_id": claim.run_id, "stage": claim.stage, "partition_id": claim.partition_id,
+                          "attempt": claim.attempt}
+        log.error(kv(discover="queue_set_aside", run=claim.run_id, call=exc.fn, hint=exc.hint, times=SET_ASIDE_AFTER))
+        self._set_aside_due = time.monotonic() + CONTRACT_SEC
+        self._heartbeat_due = 0.0
+        self.wake()
+
+    def _is_set_aside(self, h):
+        a = self.set_aside
+        return (a is not None and h.get("run_id") == a["run_id"] and h.get("stage") == a["stage"]
+                and int(h.get("partition_id") or 1) == a["partition_id"] and h.get("attempt") == a["attempt"])
+
     async def _heartbeat(self, again=True):
-        self._heartbeat_due = time.monotonic() + self.s.heartbeat_sec
+        self._heartbeat_due = time.monotonic() + HEARTBEAT_SEC
         if self.worker_id is None:
             return
         use_health = "sys_post_worker_heartbeat.v_health" in self.contract["optional"]
@@ -1669,19 +2084,28 @@ class Service(object):
         if not self.read_work:
             self.read_work = True
             self.status_word = "active"
+            await self._heartbeat()         # active before its first ask: the database doesn't offer to 'starting'
+        if self.set_aside is not None and not any(self._is_set_aside(h) for h in held):
+            log.info(kv(discover="set_aside_cleared", run=self.set_aside["run_id"]))
+            self.set_aside = None
             self._heartbeat_due = 0.0
         for h in held:
             if h.get("stage") != STAGE:
                 log.warning(kv(discover="held_other_stage", run=h.get("run_id"), stage=h.get("stage")))
                 continue
+            if self._is_set_aside(h):
+                continue
             async with self.claim_lock:
                 if self.claim is not None or self.stopping:
                     continue
                 log.info(kv(discover="resume", run=h.get("run_id"), attempt=h.get("attempt")))
-                self._start_claim(h["run_id"], h["stage"], h.get("partition_id", 1), h["attempt"], h.get("run") or {})
+                self._start_claim(h["run_id"], h["stage"], h.get("partition_id", 1), h["attempt"], h.get("run") or {},
+                                  resumed=True)
+        if self.claim is None:
+            self._ask_now.set()             # holding nothing: the loop begins with an ask, not a poll's wait
 
-    def _start_claim(self, run_id, stage, partition_id, attempt, run_block):
-        c = Claim(self, run_id, stage, partition_id, attempt, run_block)
+    def _start_claim(self, run_id, stage, partition_id, attempt, run_block, resumed=False):
+        c = Claim(self, run_id, stage, partition_id, attempt, run_block, resumed)
         self.claim = c
         c.task = asyncio.create_task(c.run())
         return c
@@ -1696,7 +2120,11 @@ class Service(object):
     async def _ask_loop(self):
         while self.fatal_reason is None and not self.stopping:
             wait = self.s.poll_sec * random.uniform(1.0 - POLL_JITTER, 1.0 + POLL_JITTER)
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.wait_for(self._ask_now.wait(), timeout=wait)
+            except asyncio.TimeoutError:
+                pass
+            self._ask_now.clear()
             if not self.can_ask():
                 continue
             try:
@@ -1712,6 +2140,7 @@ class Service(object):
         async with self.claim_lock:
             if self.claim is not None or self.stopping:
                 return False
+            self.asks += 1
             try:
                 ans = await self.db.call("sys_post_partition_claim_next", timeout=CLAIM_CALL_SEC,
                                          v_worker_id=self.worker_id)
@@ -1744,8 +2173,7 @@ class Service(object):
                 if stage != STAGE:
                     log.warning(kv(discover="held_other_stage", run=run_id, stage=stage))
                     return False
-                log.info(kv(discover="claimed", run=run_id, attempt=attempt))
-                self._start_claim(run_id, stage, partition_id, attempt, ans.get("run") or {})
+                self._start_claim(run_id, stage, partition_id, attempt, ans.get("run") or {})   # _work logs it
                 return True
             if ans.get("why") == "worker_busy":
                 self._reconcile_due = 0.0                    # it holds something it doesn't know about
@@ -1831,17 +2259,29 @@ def create_app(settings):
 # 11. main
 # =====================================================================================
 def main():
+    _doc, lines = worker_report()
+    rlog, handlers = write_report_lines(lines)
     try:
         settings = Settings()
     except SettingsError as e:
-        print(time.strftime("%Y-%m-%d %H:%M:%S") + "|ERROR|discover settings " + e.variable + ": " + e.why, flush=True)
+        text = "settings_invalid variable=" + e.variable + " problem=" + json.dumps(e.why)
+        if e.path:
+            text += " path=" + json.dumps(e.path)
+        rlog.error(text)
+        for h in handlers:
+            h.flush()
         os._exit(2)
-    setup_logging(settings)
+    rlog.info("settings_ok")
+    for h in handlers:
+        rlog.removeHandler(h)
+        h.close()
+    folder_problem = setup_logging(settings)
 
     import uvicorn
 
     app = create_app(settings)
     svc = app.config["service"]
+    svc.note_folder(folder_problem)
     exit_code = {"code": 0}
 
     class Server(uvicorn.Server):
@@ -1891,7 +2331,7 @@ def main():
 
 # =====================================================================================
 # The walks: each module registers its walker when imported. Imported last, because each uses the
-# names above. A walk whose driver isn't in the image still registers; walkable_types() leaves it out.
+# names above. A walk whose driver isn't in the image still registers; offered_types() says why it isn't offered.
 # =====================================================================================
 import walk_directory       # noqa: E402,F401
 import walk_postgres        # noqa: E402,F401

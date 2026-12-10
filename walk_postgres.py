@@ -24,10 +24,10 @@ import ds_connect_lib as dcl
 import ds_discover as dd
 
 PAGE = 500                          # tables read between two stop points
+LISTS_AHEAD = 50                    # the table lists of this many schemas read in one pass over pg_class: the catalog
+LISTS_ROWS_MAX = 20000              # has no index by schema, so each pass reads all of it. At most this many rows kept
 SCAN_SQL_MAX_COLS = 200             # V1's cap on scan_sql's width
 LOCK_TIMEOUT_MS = 5000
-PLACE_TRIES = 3
-PLACE_RETRY_DELAYS = (2.0, 5.0)
 SYSTEM_SCHEMAS = ("information_schema",)          # and every pg_* schema
 KEY_TYPES = {"p": "primary", "u": "unique", "f": "foreign"}
 CHAR_TYPES = {1042, 1043}           # bpchar, varchar: atttypmod - 4 is the length
@@ -114,6 +114,9 @@ class PostgresWalker(dd.Walker):
         self._closed = threading.Event()
         self.schemas = []
         self.tables = []
+        self._order = []                # the usable schemas' oids, in the order they are walked
+        self._lists = {}                # schema oid -> its tables, (oid, name, kind, reltuples, owner), by name in C order
+        self._lists_lock = threading.Lock()
         self._watcher = threading.Thread(target=self._watch, name="ds-pg-stop", daemon=True)
         self._watcher.start()
 
@@ -263,7 +266,42 @@ class PostgresWalker(dd.Walker):
                     "and relname = any(%s)", (candidates,))):
                 found.setdefault(nsp, set()).add(rel)
             units = [u for u in units if found.get(u.oid, set()) & set(self.tables_for(u.id))]
+        self._order = [u.oid for u in units if u.usable]
         return units
+
+    def _list_of(self, unit):
+        """The schema's tables, read with the next LISTS_AHEAD schemas' in one pass over pg_class; None when the
+        schema's list didn't fit in LISTS_ROWS_MAX rows (its pages are then read one by one, as a page query)."""
+        with self._lists_lock:
+            if unit.oid in self._lists:
+                return self._lists[unit.oid]
+            try:
+                i = self._order.index(unit.oid)
+            except ValueError:
+                return None
+            group = [o for o in self._order[i:i + LISTS_AHEAD] if o not in self._lists]
+            rows = self.query(
+                "select c.relnamespace, c.oid, c.relname, c.relkind, c.reltuples, r.rolname from pg_class c "
+                "left join pg_roles r on r.oid = c.relowner "
+                "where c.relnamespace = any(%s::oid[]) and c.relkind in ('r', 'p') and not c.relispartition "
+                "order by array_position(%s::oid[], c.relnamespace), c.relname::text collate \"C\" limit %s",
+                (group, group, LISTS_ROWS_MAX + 1))
+            full = rows[:LISTS_ROWS_MAX]
+            lists = {o: [] for o in group}
+            for nsp, oid, name, kind, reltuples, owner in full:
+                lists[nsp].append((oid, name, kind, reltuples, owner))
+            if len(rows) > LISTS_ROWS_MAX:
+                cut = rows[LISTS_ROWS_MAX][0]           # the schema the cap fell in, and every one after it: not read
+                for o in group[group.index(cut):]:
+                    lists.pop(o, None)
+                if cut == unit.oid:
+                    self._lists[unit.oid] = None
+            self._lists.update(lists)
+            return self._lists.get(unit.oid)
+
+    def _done_with(self, unit):
+        with self._lists_lock:
+            self._lists.pop(unit.oid, None)
 
     def _with_link(self, fn):
         """fn, again once after signing in afresh when the connection broke."""
@@ -295,19 +333,21 @@ class PostgresWalker(dd.Walker):
                 if _is_link_error(e):
                     self.reconnect()            # raises the library's code when the source is out of reach
                 tries += 1
-                if tries >= PLACE_TRIES:
+                if tries >= dd.PLACE_TRIES:
                     self.unlisted_schema(unit, "timed out" if isinstance(e, PlaceTimeout) else "connection lost")
                     return
                 dd.log.info(dd.kv(discover="place_retry", run=self.ctx.run_id, round=tries))
-                self.ctx.sleep(PLACE_RETRY_DELAYS[min(tries - 1, len(PLACE_RETRY_DELAYS) - 1)])
+                self.ctx.sleep(dd.PLACE_RETRY_DELAYS[min(tries - 1, len(dd.PLACE_RETRY_DELAYS) - 1)])
                 continue
             tries = 0
             if not page:
+                self._done_with(unit)
                 return
             for el in page:
                 self.ctx.emit(el)
             after = page[-1]["name"]
             if len(page) < PAGE:
+                self._done_with(unit)
                 return
 
     def unlisted_schema(self, unit, why):
@@ -316,17 +356,22 @@ class PostgresWalker(dd.Walker):
 
     def table_page(self, unit, names, after):
         """Up to PAGE tables of the schema whose name sorts after `after`, as elements."""
-        sql = ("select c.oid, c.relname, c.relkind, c.reltuples, r.rolname from pg_class c "
-               "left join pg_roles r on r.oid = c.relowner "
-               "where c.relnamespace = %s and c.relkind in ('r', 'p') and not c.relispartition "
-               "and c.relname::text collate \"C\" > %s collate \"C\"")
-        args = [unit.oid, after]
-        if names is not None:
-            sql += " and c.relname = any(%s)"
-            args.append(names)
-        sql += " order by c.relname::text collate \"C\" limit %s"
-        args.append(PAGE)
-        rows = self.query(sql, args)
+        listed = self._list_of(unit) if names is None else None
+        if listed is not None:
+            # C order is the order of the names' UTF-8 bytes, which is the order of their code points
+            rows = [r for r in listed if r[1] > after][:PAGE]
+        else:
+            sql = ("select c.oid, c.relname, c.relkind, c.reltuples, r.rolname from pg_class c "
+                   "left join pg_roles r on r.oid = c.relowner "
+                   "where c.relnamespace = %s and c.relkind in ('r', 'p') and not c.relispartition "
+                   "and c.relname::text collate \"C\" > %s collate \"C\"")
+            args = [unit.oid, after]
+            if names is not None:
+                sql += " and c.relname = any(%s)"
+                args.append(names)
+            sql += " order by c.relname::text collate \"C\" limit %s"
+            args.append(PAGE)
+            rows = self.query(sql, args)
         if not rows:
             return []
         oids = [r[0] for r in rows]

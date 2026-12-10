@@ -1,10 +1,11 @@
-# Data Sentinel discovery worker (V2) - to WORKER-STANDARD 2026-46-06
+# Data Sentinel discovery worker (V2) - to the worker core standard 2026-48-37 and its changes 2026-49-105
 FROM python:3.13-slim-trixie
 
 ARG DS_UID=10001
 ARG DS_GID=10001
 
-# Who it is, as the conductor's image sets its own three. 5600 until the workers' ports are assigned.
+# Who it is, by default: a stack file gives each worker its own name and port (DEV: 6501 to 6504), the one port
+# it listens on and gives at check-in (standard 2026-49-105 §1); the health check reads the same variable.
 ENV DS_SERVICE=ds_discover \
     DS_SERVICE_EXTERNAL_HOST=ds_discover \
     DS_SERVICE_EXTERNAL_PORT=5600 \

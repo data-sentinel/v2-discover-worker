@@ -53,17 +53,22 @@
 #                              checked, so a share mounted after start works (root_not_mounted names a root that
 #                              isn't there); from_legacy turns Laserfiche's certificatetrust over, because V1 had
 #                              it backwards; 41 codes in the catalogue.
-__version__ = '2026.47.3'    # for the discovery walks (discover_note_2026.47.1): handle.call and the HTTP handle's surface
+#__version__ = '2026.47.3'   # for the discovery walks (discover_note_2026.47.1): handle.call and the HTTP handle's surface
 #                              named as a caller's to use; connect(..., retries=N) for 429 and 503 on a long walk, with
 #                              retry_after in service_error when it gives up; handle.token_for(resource) on the Entra types;
 #                              handle.as_user(email) on gmail and gdocs; optional permissions in types() (Teams chats);
 #                              a handle used from several threads is tested. Nothing that 2026.47.2 had changes.
+__version__ = '2026.47.4'    # sqlserver2008 (Kevin, 13 November: legacy, but customers have it): SQL Server 2008 and
+#                              2008 R2 through pymssql and the FreeTDS and OpenSSL 1.1.1 its wheel carries, with the old
+#                              TLS those servers need set for that one server, in a FreeTDS section kept in memory -
+#                              never for the process, never on disk. Same keys and codes as sqlserver; 20 types.
 
 import os
 import re
 import json
 import stat
 import base64
+import hashlib
 import socket
 import struct
 import logging
@@ -982,7 +987,7 @@ _Connector = namedtuple("_Connector", "source_type fields secret_keys needs perm
                         defaults=(None,))
 _CONNECTORS = {}
 # the order types() lists them in: databases, Microsoft, Google, the rest, files
-_TYPE_ORDER = ("postgres", "sqlserver", "oracle_service", "oracle_sid", "mongo", "databricks", "fabric", "dynamics",
+_TYPE_ORDER = ("postgres", "sqlserver", "sqlserver2008", "oracle_service", "oracle_sid", "mongo", "databricks", "fabric", "dynamics",
                "dataverse", "sharepoint", "onedrive", "msoutlook", "teams", "gmail", "gdocs", "box", "laserfiche",
                "blink", "directory")
 
@@ -1052,6 +1057,7 @@ def _modules_missing(*pairs):
 _REQUIREMENTS = {
     "postgres": _modules_missing(("psycopg2", "psycopg2")),
     "sqlserver": _odbc_missing,
+    "sqlserver2008": _modules_missing(("pymssql", "pymssql")),     # its wheel carries FreeTDS and OpenSSL 1.1.1
     "oracle": _oracle_missing,
     "mongo": _modules_missing(("pymongo", "PyMongo"), ("dns", "dnspython")),
     "http": _modules_missing(("requests", "Requests")),
@@ -1511,6 +1517,158 @@ _register("sqlserver",
           fields=(("host", True, None), ("port", False, 1433), ("database", True, None), ("username", True, None),
                   ("password", True, None), ("trust_server_certificate", False, False), ("encrypt", False, True)),
           secret_keys=("password",), needs=("sqlserver",), open_fn=_mssql_open, probe_fn=_mssql_probe)
+
+
+# ---------------------------------------------------------------------------
+# sqlserver2008 (legacy: SQL Server 2008 and 2008 R2, which speak TLS 1.0 only)
+#   sign-in: pymssql, through the FreeTDS (1.5) and OpenSSL (1.1.1) its wheel carries      read: select 1
+#   The same keys as sqlserver; a host 'server\instance' asks the server's SQL Browser for the port.
+#
+#   What only these servers need - TLS 1.0, and ciphers at security level 0 - is set in a FreeTDS
+#   section for that one server, as V1 did (build_legacy_mssql_engine), and never for the process:
+#   ODBC Driver 18, the system's OpenSSL 3 and every other connection keep their own settings. The
+#   sections are kept in memory (a memfd that FreeTDS reads through FREETDSCONF), not on disk, and hold
+#   no secret: host, port, TDS version, encryption, the CA file. TDS 7.3, not 'auto': after a failed
+#   sign-in 'auto' tries again with an older version, which would send the password twice.
+#   FreeTDS doesn't say why a TLS handshake failed, so every TLS failure here is tls_failed, except
+#   when its message names the certificate.
+# ---------------------------------------------------------------------------
+_FREETDS = {"fd": None, "sections": set(), "lock": threading.Lock()}
+_FREETDS_TDS_VERSION = "7.3"
+_PYMSSQL_NUMBER_RE = re.compile(r"(?:DB-Lib error message|Msg) (\d{3,6})")
+_FREETDS_NAME_RE = re.compile(r"\(ds_[0-9a-f]{20}(?:\\[^)]*)?\)")
+
+
+def _freetds_section(host, port, encrypt, trust, ca_file):
+    """The name of the in-memory FreeTDS section for one server and its settings, added the first time."""
+    _lines = ["host = " + host]
+    if port is not None:
+        _lines.append("port = " + str(port))
+    _lines.append("tds version = " + _FREETDS_TDS_VERSION)
+    if encrypt:
+        _lines += ["encryption = require", "enable tls v1 = yes", "openssl ciphers = DEFAULT@SECLEVEL=0"]
+        if not trust:
+            _ca = ca_file or _system_ca_file()
+            if _ca:
+                _lines.append("ca file = " + _ca)     # 'system' would be the carried OpenSSL's folder, not Debian's
+    else:
+        _lines.append("encryption = off")
+    _body = "".join("\t" + _l + "\n" for _l in _lines)
+    _name = "ds_" + hashlib.sha256(_body.encode("utf-8")).hexdigest()[:20]
+    with _FREETDS["lock"]:
+        if _name not in _FREETDS["sections"]:
+            if _FREETDS["fd"] is None:
+                _fd = os.memfd_create("ds_freetds")
+                os.environ["FREETDSCONF"] = "/proc/%d/fd/%d" % (os.getpid(), _fd)
+                _FREETDS["fd"] = _fd
+            # sections are only ever added, at the end: a connect reading the file meanwhile reads its own whole
+            os.write(_FREETDS["fd"], ("[" + _name + "]\n" + _body).encode("utf-8"))
+            _FREETDS["sections"].add(_name)
+    return _name
+
+
+def _pymssql_error(exc, c, ctx, shown, port, named):
+    """pymssql's errors carry DB-Lib's and the server's message numbers in their text."""
+    _first = (getattr(exc, "args", ()) or (None,))[0]
+    _parts = _first if isinstance(_first, tuple) else getattr(exc, "args", ())
+    _text = " ".join((_p.decode("utf-8", "replace") if isinstance(_p, bytes) else str(_p))
+                     for _p in _parts if not isinstance(_p, int)) or str(exc)
+    _text = _FREETDS_NAME_RE.sub("(" + str(shown) + ")", _text)    # FreeTDS echoes the section's name: say the host
+    _low = _text.lower()
+    _numbers = set(int(_n) for _n in _PYMSSQL_NUMBER_RE.findall(_text))
+    if _parts and isinstance(_parts[0], int):
+        _numbers.add(_parts[0])
+    _account = c.get("username")
+    if 4060 in _numbers:
+        return ConnectError("database_unavailable", {"host": shown, "database": c.get("database")})
+    if 18486 in _numbers:
+        return ConnectError("signin_locked", {"account": _account})
+    if _numbers & {18487, 18488}:
+        return ConnectError("signin_password_expired", {"account": _account})
+    if _numbers & {18456, 18452}:
+        return ConnectError("signin_rejected", {"account": _account})
+    if "certificate" in _low or "self-signed" in _low or "self signed" in _low:
+        return ConnectError(_tls_code(_text), {"host": shown})
+    if "ssl" in _low or " tls" in _low:
+        return ConnectError("tls_failed", {"host": shown})
+    if 20003 in _numbers or "timed out" in _low:
+        if ctx.connected:
+            return ctx.no_reply(shown)
+        if named:
+            return ConnectError("unexpected", {"reason": "the sign-in to the named instance timed out"})
+        return ConnectError("no_answer", {"host": shown, "port": port, "s": STEP_TCP_SEC})
+    if "connection refused" in _low and port is not None:
+        return ConnectError("refused", {"host": shown, "port": port})
+    if 20009 in _numbers and named:
+        return ConnectError("unexpected", {"reason": "the server's SQL Browser didn't give a port for the instance"})
+    if 20002 in _numbers and _as_bool(c.get("encrypt"), True) and ctx.connected:
+        return ConnectError("tls_failed", {"host": shown})     # connected, then refused before the sign-in
+    _line = next((_l.strip() for _l in _text.splitlines() if _l.strip() and not _l.startswith("DB-Lib error")), "")
+    return ConnectError("unexpected", {"reason": _reason(_line or _text.strip().splitlines()[0], ctx.secrets)})
+
+
+def _mssql2008_open(c, ctx):
+    pymssql = ctx.driver("pymssql")
+    _host = str(c["host"]).strip()
+    _shown = _bare_host(_host)
+    _named = "\\" in _host
+    _port = None if _named else _port_of(c, 1433)
+    if _named:
+        _lookup(ctx, _host, shown=_shown)                       # no port to try: SQL Browser gives it
+    else:
+        _reach(ctx, _host, _port)
+    _section = _freetds_section(_shown, _port, _as_bool(c.get("encrypt"), True),
+                                _as_bool(c.get("trust_server_certificate"), False), ctx.ca_file)
+    _cap = max(1, int(ctx.step(STEP_CALL_SEC)))
+    ctx.cap = _cap
+    _err = None
+    try:
+        _conn = pymssql.connect(
+            server=_section + ("\\" + _host.split("\\", 1)[1] if _named else ""),
+            port=str(_port) if _port is not None else "1433",   # pymssql adds it to the name: the section's own
+            user=str(c["username"]), password=str(c["password"]), database=str(c["database"]),
+            login_timeout=_cap, timeout=0, charset="UTF-8", appname=_APP_NAME, autocommit=True)
+    except Exception as _e:
+        _err = _pymssql_error(_e, c, ctx, _shown, _port, _named)
+    if _err is not None:
+        raise _err
+    return Handle("sqlserver2008", _conn, _conn.close, shown_host=_shown, port=_port)
+
+
+def _mssql2008_probe(handle, c, ctx):
+    _conn = handle.client
+    _err = None
+    _raw = getattr(_conn, "_conn", None)                        # pymssql's own connection: where its query limit is
+    try:
+        if _raw is not None:
+            _raw.query_timeout = max(1, int(ctx.step(STEP_CALL_SEC)))
+            ctx.cap = _raw.query_timeout
+        _cur = _conn.cursor()
+        _cur.execute("select 1")
+        _cur.fetchone()
+        _cur.close()
+    except ConnectError:
+        raise
+    except Exception as _e:
+        _low = str(_e).lower()
+        if "timeout" in _low or "timed out" in _low:
+            _err = ctx.no_reply(handle.shown_host)
+        else:
+            _err = _pymssql_error(_e, c, ctx, handle.shown_host, handle.port, handle.port is None)
+    finally:
+        if _raw is not None:
+            try:
+                _raw.query_timeout = 0
+            except Exception:
+                pass
+    if _err is not None:
+        raise _err
+
+
+_register("sqlserver2008",
+          fields=(("host", True, None), ("port", False, 1433), ("database", True, None), ("username", True, None),
+                  ("password", True, None), ("trust_server_certificate", False, False), ("encrypt", False, True)),
+          secret_keys=("password",), needs=("sqlserver2008",), open_fn=_mssql2008_open, probe_fn=_mssql2008_probe)
 
 
 # ---------------------------------------------------------------------------
@@ -2652,6 +2810,7 @@ _GRAPH_V1 = {"URL": "base_url", "AzureTenant": "tenant_id", "OAuthClientId": "cl
 _LEGACY_RENAMES = {
     "postgres": {},
     "sqlserver": {"certificatetrust": "trust_server_certificate"},
+    "sqlserver2008": {"certificatetrust": "trust_server_certificate"},
     "oracle_service": {"database": "service_name", "initStr": "session_init"},
     "oracle_sid": {"database": "sid", "initStr": "session_init"},
     "mongo": {},
@@ -2671,6 +2830,8 @@ _V2_KEYS = {
     "postgres": {"host": None, "port": 5432, "database": None, "username": None, "password": None, "ssl_mode": "prefer"},
     "sqlserver": {"host": None, "port": 1433, "database": None, "username": None, "password": None,
                   "trust_server_certificate": False, "encrypt": True},
+    "sqlserver2008": {"host": None, "port": 1433, "database": None, "username": None, "password": None,
+                      "trust_server_certificate": False, "encrypt": True},
     "oracle_service": {"host": None, "port": 1521, "service_name": None, "username": None, "password": None,
                        "session_init": None},
     "oracle_sid": {"host": None, "port": 1521, "sid": None, "username": None, "password": None, "session_init": None},
@@ -2765,7 +2926,7 @@ def from_legacy(source_type, v1_connection):
         # field means what it says, so the value is turned over here: the connection behaves
         # in V2 as it did in V1, and the form then shows honestly that it isn't validated.
         _out["trust_server_certificate"] = not _v1_flag(_v1.get("certificatetrust"), _V1_TRUE)
-    elif _st == "sqlserver" and "trust_server_certificate" in _out:
+    elif _st in ("sqlserver", "sqlserver2008") and "trust_server_certificate" in _out:
         _out["trust_server_certificate"] = _v1_flag(_out["trust_server_certificate"], _V1_YES)     # straight through
     for _b in ("trust_server_certificate", "encrypt", "tls"):
         if _b in _out:
