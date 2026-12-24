@@ -17,7 +17,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
-COPY main.py ds_discover.py ds_connect_lib.py walk_*.py ./
+COPY main.py ds_discover.py ds_connect_lib.py read_access*.py walk_*.py release_notes.json ./
 
 RUN groupadd --gid ${DS_GID} sentinel \
  && useradd --uid ${DS_UID} --gid ${DS_GID} --no-create-home --shell /usr/sbin/nologin sentinel \

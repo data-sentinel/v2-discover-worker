@@ -10,6 +10,8 @@
 #   source   {"scan_sql": ...}: V1's SELECT of the table's columns, bytea left out, 200 columns at most,
 #            identifiers quoted for PostgreSQL (V1 wrote SQL Server's brackets)
 #   owners   the table's owner and its schema's owner, as roles
+#   access   who can open it (read_access_pg.py; DS_DISCOVER_ACCESS off leaves it out): the key of its list, its owner as
+#            a who, and what the schema stops
 #   units    schemas, by name. A schema the connecting role has no USAGE on is one unlisted place, and none
 #            of its tables is handed in (architect 2026-47-01, 3.1). A table without SELECT is handed in.
 #
@@ -22,6 +24,8 @@ import threading
 
 import ds_connect_lib as dcl
 import ds_discover as dd
+import read_access as ra
+import read_access_pg as rap
 
 PAGE = 500                          # tables read between two stop points
 LISTS_AHEAD = 50                    # the table lists of this many schemas read in one pass over pg_class: the catalog
@@ -96,6 +100,11 @@ class Session(object):
         return '"' + ident.replace('"', '""') + '"'
 
 
+class NoRoles(object):
+    """In place of the roles, when they couldn't be read: no list was, so there is nobody to describe."""
+    open_all = ()
+
+
 @dd.register
 class PostgresWalker(dd.Walker):
     source_type = "postgres"
@@ -117,6 +126,8 @@ class PostgresWalker(dd.Walker):
         self._order = []                # the usable schemas' oids, in the order they are walked
         self._lists = {}                # schema oid -> its tables, (oid, name, kind, reltuples, owner), by name in C order
         self._lists_lock = threading.Lock()
+        self.access = None              # who can open each table: read_access_pg.Reader, from the first page on
+        self._access_lock = threading.Lock()
         self._watcher = threading.Thread(target=self._watch, name="ds-pg-stop", daemon=True)
         self._watcher.start()
 
@@ -350,9 +361,16 @@ class PostgresWalker(dd.Walker):
                 self._done_with(unit)
                 return
 
+    def place(self, unit):
+        """The schema as the element it is handed in as when it can't be listed."""
+        return self.place_element(unit, "unexpected")
+
+    def place_element(self, unit, why):
+        return self.ctx.unlisted(key=unit.id, name=unit.id, path="", under=unit.id, obj_type="postgres",
+                                 obj_subtype="schema", params={"reason": why}, host=self.host)
+
     def unlisted_schema(self, unit, why):
-        self.ctx.emit(self.ctx.unlisted(key=unit.id, name=unit.id, path="", under=unit.id, obj_type="postgres",
-                                        obj_subtype="schema", params={"reason": why}, host=self.host))
+        self.ctx.emit(self.place_element(unit, why))
 
     def table_page(self, unit, names, after):
         """Up to PAGE tables of the schema whose name sorts after `after`, as elements."""
@@ -409,7 +427,56 @@ class PostgresWalker(dd.Walker):
                         "rows": rows_n, "created_at": None, "modified_at": None, "accessed_at": None,
                         "owners": owners, "to_scan": bool(scan_sql), "source": {"scan_sql": scan_sql},
                         "schema": {"columns": cols, "constraints": cons}, "metadata": {}})
+        if self.ctx.reads_access:
+            self.tell_access(unit, oids, out)
         return out
+
+    # ---- who can open them
+    def tell_access(self, unit, oids, elements):
+        """Put who can open each table on its element. A page whose lists can't be read is handed in all the same, with
+        why: only a stop or a broken connection goes further."""
+        try:
+            with self._access_lock:
+                if self.access is None:
+                    reader = rap.Reader(self.query, self.session().conn.server_version)
+                    book = ra.AccessBook(reader.roles)
+                    if self.ctx.access is not None:             # an earlier page couldn't read the roles: its count goes on
+                        book.unread.update(self.ctx.access.unread)
+                    self.ctx.access, self.access = book, reader
+            found = self.access.page(unit.oid, oids)
+        except dd.WalkStopped:
+            raise
+        except PlaceTimeout:
+            found = "timed out"
+        except Exception as e:
+            if _is_link_error(e):
+                raise
+            dd.log.warning(dd.kv(discover="access_not_read", run=self.ctx.run_id, tables=len(oids), where=dd.where(e)))
+            found = "the database refused the question"
+        if self.ctx.access is None:                 # not even the roles: nothing to keep lists by, so the walk counts here
+            self.ctx.access = ra.AccessBook(NoRoles())
+        book = self.ctx.access
+        for oid, el in zip(oids, elements):
+            hit = found.get(oid) if isinstance(found, dict) else None
+            if hit is None:
+                why = found if isinstance(found, str) else "it was no longer there"
+                book.couldnt(why)
+                el["access_unread"] = dd.reason("access_not_readable", {"reason": why})
+                continue
+            owner, stopped, lines, row_security = hit
+            try:
+                key = book.keep(lines)
+            except ra.Unreadable as e:
+                book.couldnt(str(e))
+                el["access_unread"] = dd.reason("access_not_readable", {"reason": str(e)})
+                continue
+            el["owner_who"] = owner
+            if stopped:
+                el["owner_stopped"] = stopped
+            if row_security:
+                el["access_flags"] = ["row_security"]
+            el["access"] = key
+            book.count()
 
     def sizes(self, oids, partitioned):
         """pg_table_size for each table; for a partitioned table, the sum over its partitions.

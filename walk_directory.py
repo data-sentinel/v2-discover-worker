@@ -8,6 +8,9 @@
 #            carries 'path_b64', the raw bytes of the path below root_path, because its key is escaped
 #   units    each include path's own files, and each top folder under it, by path
 #   owners   the file's owner and group and its folder's owner, as V1 resolves them, LDAP left out
+#   access   who can open it (read_access.py; DS_DISCOVER_ACCESS off leaves it out): the key of its list, its owner as a
+#            who, and what a closed folder above stops. The list is an extended attribute: the file isn't opened. One
+#            more call to the share for each file and folder, except on a Windows share, whose owner comes with it
 #
 # Nothing is opened: folders are listed and entries stat'ed, so no file's access time moves. Links,
 # devices, sockets and pipes are not handed in, nor the files an operating system leaves behind, whose folders
@@ -21,6 +24,7 @@ import grp
 import os
 import pwd
 import re
+import statistics
 import struct
 import threading
 import time
@@ -30,15 +34,19 @@ from datetime import datetime, timezone
 
 import ds_connect_lib as dcl
 import ds_discover as dd
+import read_access as ra
 
 PAGE = 500                          # entries read between two stop points
 FACTS_AT_ONCE = 16                  # a page's files have their facts read this many at a time: a share over a network
                                     # answers each read in about a millisecond, and answers several at once as fast
 FACTS_SLICE_MIN = 2                 # a slice holds at least this many files, so a page of 4 or more is read in slices
-FACTS_SLOW_SEC = 0.0002             # facts read slower than this a file, on average, are read FACTS_AT_ONCE at a time;
-                                    # faster (a local disk: a few microseconds) they are read one by one, as a thread's
-                                    # hand-off would cost more than the read and take a processor from the database
+FACTS_SLOW_SEC = 0.0002             # when a file's facts usually take longer than this, they are read FACTS_AT_ONCE at a
+                                    # time; faster (a local disk: a few microseconds) they are read one by one, as a
+                                    # thread's hand-off would cost more than the read and take a processor from the database
 SMB_FSTYPES = {"cifs", "smb3", "smbfs"}
+SMB_LIST = "system.cifs_acl"        # where a mount keeps an object's list, by its file system's type
+LIST_OF = dict({t: SMB_LIST for t in SMB_FSTYPES}, nfs4="system.nfs4_acl")
+OTHER_LIST = "system.posix_acl_access"      # every other type's, a local disk's and NFS version 3's among them
 SHARE_NOTE = "mounted share: os owner is the mount mapping, not the NTFS owner"
 # what another try can pass: a dropped connection, a busy share. A timeout too (ShareTimeout). Not a
 # permission denied, which is an unlisted place at once (architect 2026-47-01, 3.4)
@@ -54,22 +62,6 @@ def retryable(exc):
 # ------------------------------------------------------------------------------------------------
 # owners: V1's OwnerResolver without LDAP
 # ------------------------------------------------------------------------------------------------
-def read_colon_file(path):
-    """passwd / group rows by their numeric id (the third field). {} when absent or unreadable."""
-    rows = {}
-    if not path:
-        return rows
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                fields = line.rstrip("\n").split(":")
-                if len(fields) >= 3 and fields[2].isdigit():
-                    rows.setdefault(int(fields[2]), fields)
-    except OSError:
-        pass
-    return rows
-
-
 def sid_from_security_descriptor(sd):
     """The owner SID string from a self-relative NT security descriptor (system.cifs_acl), or None."""
     try:
@@ -115,17 +107,18 @@ def _unescape_mount(s):
 
 
 class OwnerResolver(object):
-    """Names for the numeric owners a mounted share reports: the owner map file, then the container's own
-    users and groups, then the host's passwd and group files. A SID is named from the map file only.
-    What can't be named is handed in by its raw id (ruling 7)."""
+    """Names for the numeric owners a mounted share reports: the owner map file, then the host's passwd and group files,
+    then the container's own users and groups (architect 2026-49-331, ruling 4). A SID is named from the map file only.
+    What can't be named is handed in by its raw id (ruling 7). own_numbers: the data source has a set of user and group
+    numbers of its own (its numbers_of), which the installation's files know nothing of: its numbers get no name."""
 
-    def __init__(self, owner_map, host_passwd, host_group):
+    def __init__(self, owner_map, host_passwd, host_group, own_numbers=False):
         self._map = {}
         for section in ("users", "groups", "sids"):
             v = (owner_map or {}).get(section)
             self._map[section] = v if isinstance(v, dict) else {}
-        self._passwd = read_colon_file(host_passwd)
-        self._group = read_colon_file(host_group)
+        self.own_numbers = own_numbers
+        self.host = ra.HostNames() if own_numbers else ra.HostNames(host_passwd, host_group)
         self._names = {}
         self._entries = {}
         self._lock = threading.Lock()
@@ -155,16 +148,16 @@ class OwnerResolver(object):
         return name, email
 
     def user(self, uid):
-        return self._resolve(("uid", uid), (
+        return self._resolve(("uid", uid), () if self.own_numbers else (
             lambda: self._from_map("users", uid),
-            lambda: {"name": pwd.getpwuid(uid).pw_name},
-            lambda: {"name": self._passwd[uid][0]} if uid in self._passwd else None))
+            lambda: {"name": self.host.uid_name.get(uid)},
+            lambda: {"name": pwd.getpwuid(uid).pw_name}))
 
     def group(self, gid):
-        return self._resolve(("gid", gid), (
+        return self._resolve(("gid", gid), () if self.own_numbers else (
             lambda: self._from_map("groups", gid),
-            lambda: {"name": grp.getgrgid(gid).gr_name},
-            lambda: {"name": self._group[gid][0]} if gid in self._group else None))
+            lambda: {"name": self.host.gid_name.get(gid)},
+            lambda: {"name": grp.getgrgid(gid).gr_name}))
 
     def sid(self, sid):
         return self._resolve(("sid", sid), (lambda: self._from_map("sids", sid),))
@@ -287,10 +280,11 @@ _statx = _load_statx()
 
 class FileStat(object):
     """What the walk keeps of a file's stat. birth is None where the file system reports no birth time."""
-    __slots__ = ("size", "uid", "gid", "atime", "mtime", "birth")
+    __slots__ = ("size", "uid", "gid", "atime", "mtime", "birth", "mode")
 
-    def __init__(self, size, uid, gid, atime, mtime, birth):
+    def __init__(self, size, uid, gid, atime, mtime, birth, mode):
         self.size, self.uid, self.gid, self.atime, self.mtime, self.birth = size, uid, gid, atime, mtime, birth
+        self.mode = mode
 
 
 def _ts(t):
@@ -306,13 +300,14 @@ def file_stat(path):
         if _statx(AT_FDCWD, os.fsencode(path), AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
                   STATX_BASIC_STATS | STATX_BTIME, ctypes.byref(buf)) == 0:
             birth = _ts(buf.stx_btime) if buf.stx_mask & STATX_BTIME else None
-            return FileStat(buf.stx_size, buf.stx_uid, buf.stx_gid, _ts(buf.stx_atime), _ts(buf.stx_mtime), birth)
+            return FileStat(buf.stx_size, buf.stx_uid, buf.stx_gid, _ts(buf.stx_atime), _ts(buf.stx_mtime), birth,
+                            buf.stx_mode)
         err = ctypes.get_errno()
         if err != errno.ENOSYS:
             raise OSError(err, os.strerror(err))
         _statx = None                   # a kernel (or a seccomp profile) without statx: lstat from here on
     st = os.lstat(path)
-    return FileStat(st.st_size, st.st_uid, st.st_gid, st.st_atime, st.st_mtime, None)
+    return FileStat(st.st_size, st.st_uid, st.st_gid, st.st_atime, st.st_mtime, None, st.st_mode)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -352,14 +347,54 @@ class ShareCalls(object):
                 raise ShareTimeout()
 
 
-def _open_folder(real, want_sid):
+class Mount(object):
+    """A mounted file system, as the walk needs it. lists: the attribute its objects' lists are in, or None when it said
+    that it keeps none (asked once)."""
+    __slots__ = ("point", "smb", "lists")
+
+    def __init__(self, point, fstype):
+        self.point = point
+        self.smb = fstype in SMB_FSTYPES
+        self.lists = LIST_OF.get(fstype, OTHER_LIST)
+
+
+def raw_list(path, mount):
+    """An object's list as the mount gives it. b"": it has none of its own, or the mount keeps none, and the mode is all.
+    A string: the name of the error, when it couldn't be read."""
+    if mount.lists is None:
+        return b""
+    try:
+        return os.getxattr(path, mount.lists, follow_symlinks=False)
+    except OSError as e:
+        if e.errno == errno.EOPNOTSUPP and not mount.smb:
+            mount.lists = None
+            return b""
+        if e.errno == errno.ENODATA and not mount.smb:
+            return b""
+        return errno.errorcode.get(e.errno, "EIO")
+
+
+def _sid_and_list(path, mount, read_lists):
+    """(the NTFS owner's SID or None, the list or None when lists aren't read). On a Windows share one read gives both."""
+    if not mount.smb:
+        return None, (raw_list(path, mount) if read_lists else None)
+    if not read_lists:
+        return ntfs_owner_sid(path), None
+    raw = raw_list(path, mount)
+    return (sid_from_security_descriptor(raw) if isinstance(raw, bytes) else None), raw
+
+
+def _open_folder(real, mount, read_lists):
     it = os.scandir(real)
     try:
         st = os.lstat(real)
     except OSError:
         st = None
-    sid = ntfs_owner_sid(real) if want_sid else None
-    return it, st, sid
+    return (it, st) + _sid_and_list(real, mount, read_lists)
+
+
+def _folder_facts(real, mount):
+    return os.lstat(real), raw_list(real, mount)
 
 
 _facts_pool = None
@@ -374,21 +409,27 @@ def _facts_executor():
         return _facts_pool
 
 
-def _facts(rows, want_sid):
-    """The facts of some of a page's files, in place: rows are [name, kind, st, err, sid, path] lists."""
+def _facts(rows, mount, read_lists):
+    """The facts of some of a page's files, in place: rows are [name, kind, st, err, sid, raw, path] lists. Returns how
+    long each file's took."""
+    took = []
     for row in rows:
+        t0 = time.perf_counter()
         try:
-            row[2] = file_stat(row[5])
+            row[2] = file_stat(row[6])
         except FileNotFoundError:
             row[1] = "gone"
         except OSError as e:
             row[3] = e
-        if want_sid and row[2] is not None:
-            row[4] = ntfs_owner_sid(row[5])
+        if row[2] is not None and (read_lists or mount.smb):
+            row[4], row[5] = _sid_and_list(row[6], mount, read_lists)
+        took.append(time.perf_counter() - t0)
+    return took
 
 
 class Pace(object):
-    """How fast the share answers a read of a file's facts, on average over the last page: one per walk thread."""
+    """How long the share usually takes over a file's facts: the middle one of the last page's reads. One per walk thread.
+    Not the page's time over its files: read several at a time, that counts the wait for Python's own lock."""
     __slots__ = ("per_file",)
 
     def __init__(self):
@@ -399,8 +440,8 @@ class Pace(object):
         return self.per_file >= FACTS_SLOW_SEC
 
 
-def _read_page(it, want_sid, pace=None):
-    """Up to PAGE entries: (name, kind, FileStat or None, error or None, owner SID or None). The entries are
+def _read_page(it, mount, read_lists, pace=None):
+    """Up to PAGE entries: (name, kind, FileStat or None, error or None, owner SID or None, list or None). The entries are
     listed first; then the files' facts are read, FACTS_AT_ONCE at a time when the share answers slowly (pace), and
     the page keeps the listing's order."""
     rows = []
@@ -419,23 +460,22 @@ def _read_page(it, want_sid, pace=None):
             kind = "gone"
         except OSError as e:
             kind, err = "file", e
-        rows.append([entry.name, kind, None, err, None, entry.path])
+        rows.append([entry.name, kind, None, err, None, None, entry.path])
         if len(rows) >= PAGE:
             break
     todo = [r for r in rows if r[1] == "file" and r[3] is None]
-    t0 = time.monotonic()
     if len(todo) < 2 * FACTS_SLICE_MIN or pace is None or not pace.slow:
-        _facts(todo, want_sid)
-        if pace is not None and todo:
-            pace.per_file = (time.monotonic() - t0) / len(todo)
+        took = _facts(todo, mount, read_lists)
     else:
         n = min(FACTS_AT_ONCE, len(todo) // FACTS_SLICE_MIN)
         size = -(-len(todo) // n)
         pool = _facts_executor()
-        for f in [pool.submit(_facts, todo[i:i + size], want_sid) for i in range(0, len(todo), size)]:
-            f.result()
-        pace.per_file = (time.monotonic() - t0) * n / len(todo)      # what one read takes, the slices side by side
-    return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
+        took = []
+        for f in [pool.submit(_facts, todo[i:i + size], mount, read_lists) for i in range(0, len(todo), size)]:
+            took += f.result()
+    if pace is not None and took:
+        pace.per_file = statistics.median(took)
+    return [tuple(r[:6]) for r in rows]
 
 
 def _close(it):
@@ -454,6 +494,125 @@ def why_text(exc):
     if isinstance(exc, OSError) and exc.errno:
         return os.strerror(exc.errno).lower()
     return type(exc).__name__
+
+
+NO_MOUNT = Mount("", "")           # a path no mount is known for: read as a local disk
+
+
+class FolderAccess(object):
+    """Who can open each file of the walk: its own list, and what the folders above it stop. One for a walk, shared by its
+    threads: a folder's lines are asked for by the thread that walks it."""
+
+    def __init__(self, owners, ctx):
+        self.ctx = ctx
+        self.owners = owners
+        self.book = ctx.access = ra.AccessBook(ra.FileWhos(owners))
+        self.passing = ra.Passing(self.book.whos.members)
+        self._above = {}            # folder waiting to be walked, or in hand -> what the folders above it say
+        self._known = {}            # folder above a unit -> what it and those above it say
+        self._of = {}               # (owner, group, mode, list, folders) -> what is handed in
+
+    # ---- the folders above
+    def start(self, rel, facts):
+        """Before a unit is walked: what the folders above it say, the data source's own folder first. On a claim taken up
+        again they weren't walked by this one. facts(rel) reads one."""
+        above, at = (), ""
+        parts = rel.split("/") if rel else []
+        for i in range(len(parts)):
+            at = "/".join(parts[:i])
+            if at not in self._known:
+                try:
+                    st, raw = facts(at)
+                    self._known[at] = above + self._gate(st, raw)
+                except (OSError, ShareTimeout):
+                    self._known[at] = above             # it can't be asked: the unit's own walk will say what is wrong
+                self.book.count()
+            above = self._known[at]
+        self._above[rel] = above
+
+    def _gate(self, st, raw, smb=False):
+        """What a folder says of who may pass it: () when everyone may. Windows lets people through a folder closed to them
+        to a file they may open (its default), so a Windows folder says nothing."""
+        if smb or st is None:
+            return ()
+        uid, gid = st.st_uid, st.st_gid
+        k = ("folder", uid, gid, st.st_mode & 0o777, raw)
+        hit = self._of.get(k, 0)
+        if hit == 0:
+            try:
+                lines = self._lines(uid, gid, st.st_mode, raw if isinstance(raw, bytes) else b"", True)
+            except (ValueError, struct.error, IndexError):
+                lines = ra.posix_lines(uid, gid, ra.mode_as_acl(st.st_mode), ra.PASS_BITS)
+            g = ra.gate("uid:%d" % uid, lines)
+            hit = self._remember(k, () if g is None else (g,))
+        return hit
+
+    def enter(self, rel, dst, raw, mount):
+        """What the folder and those above it say of its files. Asked again when its listing is tried again."""
+        self.book.count()
+        return self._above.get(rel, ()) + self._gate(dst, raw, mount.smb)
+
+    def leave(self, rel, subfolders=(), gates=()):
+        """The folder is done with; its subfolders wait with what stands above them."""
+        self._above.pop(rel, None)
+        for child in subfolders:
+            self._above[child] = gates
+
+    # ---- a file
+    def _lines(self, uid, gid, mode, raw, folder):
+        if not raw:
+            return ra.posix_lines(uid, gid, ra.mode_as_acl(mode), ra.PASS_BITS if folder else ra.FILE_BITS)
+        if raw[:4] == b"\x02\0\0\0":                       # a POSIX list's version; a version 4 list begins with its
+            return ra.posix_lines(uid, gid, ra.parse_posix_acl(raw), ra.PASS_BITS if folder else ra.FILE_BITS)   # count
+        return ra.nfs4_lines(uid, gid, ra.parse_nfs4_acl(raw), self.owners.host.resolve,
+                             ra.mask_pass if folder else ra.mask_rights)
+
+    def _remember(self, k, v):
+        if len(self._of) >= ra.CACHE_MAX:
+            self._of.clear()
+        self._of[k] = v
+        return v
+
+    def tell(self, el, st, err, raw, mount, gates):
+        """Put who can open the file on its element, or why that isn't known."""
+        if st is None:
+            return self._unread(el, why_text(err) if err is not None else "its facts couldn't be read")
+        if isinstance(raw, str):
+            if not mount.smb:
+                el["owner_who"] = "uid:%d" % st.uid
+            return self._unread(el, ra.error_words(raw))
+        k = (raw,) if mount.smb else (st.uid, st.gid, st.mode & 0o777, raw, gates)
+        hit = self._of.get(k)
+        if hit is None:
+            try:
+                if mount.smb:
+                    owner, stopped = None, None
+                    sid, aces = ra.parse_descriptor(raw)
+                    owner = "sid:" + sid if sid else None
+                    lines = ra.ntfs_lines(aces)
+                else:
+                    owner = "uid:%d" % st.uid
+                    lines = ra.narrow(owner, self._lines(st.uid, st.gid, st.mode, raw, False), gates, self.passing)
+                    stopped = "folder" if gates and self.passing.all(owner, gates) is False else None
+                hit = (owner, stopped, self.book.keep(lines), None)
+            except ra.Unreadable as e:
+                hit = (owner, None, None, str(e))
+            except (ValueError, struct.error, IndexError):
+                hit = (None if mount.smb else owner, None, None, "it isn't in a form this worker knows")
+            self._remember(k, hit)
+        owner, stopped, key, why = hit
+        if owner:
+            el["owner_who"] = owner
+        if stopped:
+            el["owner_stopped"] = stopped
+        if why:
+            return self._unread(el, why)
+        self.book.count()
+        el["access"] = key
+
+    def _unread(self, el, why):
+        self.book.couldnt(why)
+        el["access_unread"] = dd.reason("access_not_readable", {"reason": why})
 
 
 class FolderUnit(dd.Unit):
@@ -476,15 +635,17 @@ class DirectoryWalker(dd.Walker):
         super().__init__(ctx)
         s = ctx.settings
         self.owners = OwnerResolver(getattr(s, "owner_map", {}), getattr(s, "host_passwd", None),
-                                    getattr(s, "host_group", None))
-        self.mounts = mount_table()
+                                    getattr(s, "host_group", None),
+                                    own_numbers=bool(str(ctx.connection.get("numbers_of") or "").strip()))
+        self.mounts = [Mount(point, fstype) for point, fstype in mount_table()]
         self.real_root = ctx.handle.client        # the library resolved it; built on the event loop, so no I/O on the share
         self.stored_root = str(getattr(ctx.handle, "root_path", None) or ctx.connection.get("root_path") or "")
         self.root_dev = None
         self.exclude = []
         self.types = ()
         self._local = threading.local()
-        self._on_share = {}
+        self._mount_of = {}
+        self.access = FolderAccess(self.owners, ctx) if ctx.reads_access else None
 
     # ---- helpers
     @property
@@ -536,16 +697,13 @@ class DirectoryWalker(dd.Walker):
         if self.root_dev is not None and dev != self.root_dev:
             raise dcl.ConnectError("root_not_mounted", {"root": self._file_root()})
 
-    def on_share(self, real_dir):
-        hit = self._on_share.get(real_dir)
+    def mount_of(self, real_dir):
+        hit = self._mount_of.get(real_dir)
         if hit is None:
-            hit = False
-            for point, fstype in self.mounts:
-                if real_dir == point or real_dir.startswith(point.rstrip("/") + "/"):
-                    hit = fstype in SMB_FSTYPES
-                    break
-            if len(self._on_share) < 100000:
-                self._on_share[real_dir] = hit
+            hit = next((m for m in self.mounts if real_dir == m.point or real_dir.startswith(m.point.rstrip("/") + "/")),
+                       None) or NO_MOUNT
+            if len(self._mount_of) < 100000:
+                self._mount_of[real_dir] = hit
         return hit
 
     def real(self, rel):
@@ -651,17 +809,17 @@ class DirectoryWalker(dd.Walker):
         real = self.real(rel)
         share = self.share
         try:
-            it, _st, _sid = share.run(_open_folder, real, False)
+            it, _st, _sid, _raw = share.run(_open_folder, real, NO_MOUNT, False)
         except (OSError, ShareTimeout) as e:
             self._refuse_include(rel, e)
         held = share.abandoned
         names = []
         try:
             while True:
-                page = self.share.run(_read_page, it, False)
+                page = self.share.run(_read_page, it, NO_MOUNT, False)
                 if not page:
                     break
-                names += [name for name, kind, _st, _err, _sid in page if kind == "dir"]
+                names += [row[0] for row in page if row[1] == "dir"]
                 self.ctx.stop_point()
         except (OSError, ShareTimeout) as e:
             self._refuse_include(rel, e)
@@ -684,6 +842,8 @@ class DirectoryWalker(dd.Walker):
 
     # ---- one unit
     def walk_unit(self, unit):
+        if self.access:
+            self.access.start(unit.rel, self._above)
         tries = {}
         todo = [unit.rel]
         failed = []
@@ -708,6 +868,8 @@ class DirectoryWalker(dd.Walker):
                 # release with the check's code, never a run of unlisted places
                 self.check_source()
                 if isinstance(e, (FileNotFoundError, NotADirectoryError)):
+                    if self.access:
+                        self.access.leave(rel)
                     continue                # the source is there and this folder isn't: it was removed
                 if not retryable(e):
                     self.unlisted_folder(rel, e)        # permission denied: another try can't pass
@@ -728,35 +890,53 @@ class DirectoryWalker(dd.Walker):
         if dev != self.root_dev:
             self.check_source()
 
-    def unlisted_folder(self, rel, exc):
-        if rel == "":
-            # the root itself: that is the whole source out of reach, never an unlisted place
-            raise dcl.ConnectError("path_not_readable", {"root_path": self.stored_root})
+    def _above(self, rel):
+        """A folder above a unit: its facts and its list, on the share's helper thread."""
+        real = self.real(rel)
+        return self.share.run(_folder_facts, real, self.mount_of(real))
+
+    def place(self, unit):
+        """The unit as the element it would be handed in as if it couldn't be walked (a place), or None for the root's own
+        files: a place it stops in is skipped with everything under it, and that would be the whole data source."""
+        return self.place_element(unit.rel, "unexpected") if unit.rel else None
+
+    def place_element(self, rel, why):
         parent, _sep, name = rel.rpartition("/")
         el = self.ctx.unlisted(key=shown(rel), name=shown(name), path="/" + shown(parent) if parent else "/",
                                under="/" + shown(rel), obj_type="document", obj_subtype="folder",
-                               params={"reason": why_text(exc)}, host="directory")
+                               params={"reason": why}, host="directory")
         if is_odd(rel):
             el["source"] = {"path_b64": base64.b64encode(rel.encode("utf-8", "surrogateescape")).decode("ascii")}
-        self.ctx.emit(el)
+        return el
+
+    def unlisted_folder(self, rel, exc):
+        if self.access:
+            self.access.leave(rel)
+        if rel == "":
+            # the root itself: that is the whole source out of reach, never an unlisted place
+            raise dcl.ConnectError("path_not_readable", {"root_path": self.stored_root})
+        self.ctx.emit(self.place_element(rel, why_text(exc)))
 
     def list_folder(self, rel, deep):
         """Hand in the folder's files; return its subfolders (below root_path) when deep."""
         real = self.real(rel)
-        want_sid = self.on_share(real)
+        mount = self.mount_of(real)
+        reads = self.access is not None
         share = self.share
-        it, dst, dsid = share.run(_open_folder, real, want_sid)
+        it, dst, dsid, draw = share.run(_open_folder, real, mount, reads)
         held = share.abandoned
         subfolders = []
         try:
-            dir_owner = self.owners.owner(dst.st_uid, dsid, want_sid, "directory.owner") if dst is not None else None
+            if reads:
+                gates = self.access.enter(rel, dst, draw, mount)
+            dir_owner = self.owners.owner(dst.st_uid, dsid, mount.smb, "directory.owner") if dst is not None else None
             folder_odd = is_odd(rel)
             path = "/" + shown(rel) if rel else "/"
             while True:
-                page = share.run(_read_page, it, want_sid, self.pace)
+                page = share.run(_read_page, it, mount, reads, self.pace)
                 if not page:
                     break
-                for name, kind, st, err, sid in page:
+                for name, kind, st, err, sid, raw in page:
                     child = rel + "/" + name if rel else name
                     if kind == "dir":
                         if deep:                # a shallow unit's subfolders are units of their own
@@ -768,13 +948,17 @@ class DirectoryWalker(dd.Walker):
                         if dd.left_out(name, False):
                             self.ctx.pass_over()
                         elif self.type_ok(name) and not self.excluded(child):
-                            self.ctx.emit(self.element(child, name, path, st, sid, want_sid, dir_owner,
-                                                       folder_odd or is_odd(name)))
+                            el = self.element(child, name, path, st, sid, mount.smb, dir_owner, folder_odd or is_odd(name))
+                            if reads:
+                                self.access.tell(el, st, err, raw, mount, gates)
+                            self.ctx.emit(el)
                 self.ctx.stop_point()
         finally:
             if share.abandoned == held:     # else a helper that never came back may still be inside it
                 _close(it)
         subfolders.sort()
+        if reads:
+            self.access.leave(rel, subfolders, gates)
         return subfolders
 
     def element(self, rel, name, path, st, sid, on_share, dir_owner, odd):

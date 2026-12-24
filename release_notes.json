@@ -1,0 +1,119 @@
+{
+ "format": 1,
+ "versions": [
+  {
+   "version": "2026.52.1",
+   "date": "2026-12-23",
+   "notes": [
+    {
+     "kind": "new",
+     "text": {
+      "en": "Discovery reads who can open each object: its owner, the people and groups on its list, and what each of them may do. It does so for file systems and PostgreSQL."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "Who can open a file takes in the folders above it, so a file in a closed folder isn't shown as open to everyone."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "Who is in each group comes from PostgreSQL itself, and for a file system from the site's files of users and groups. Where it isn't known, the object says so."
+     }
+    },
+    {
+     "kind": "changed",
+     "text": {
+      "en": "The name of a file's owner comes from the site's own files first, so an owner found earlier may show another name after the next discovery."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A folder or a schema that a worker stops in three times is skipped and listed on the run, and discovery goes on with the rest."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "Each run has a log folder of its own, with one file for each discovery worker's queue, so a run's lines are found without searching a worker's whole log."
+     }
+    },
+    {
+     "kind": "changed",
+     "text": {
+      "en": "A discovery worker that is stopped says so before it exits: its page reads Stopped at once, and another worker can take its queue."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A discovery worker's page lists the site's files of user and group names, with how many names each one gives."
+     }
+    }
+   ]
+  },
+  {
+   "version": "2026.50.1",
+   "date": "2026-12-09",
+   "notes": [
+    {
+     "kind": "changed",
+     "text": {
+      "en": "Discovering a file share over a network is several times faster when the share answers slowly."
+     }
+    },
+    {
+     "kind": "changed",
+     "text": {
+      "en": "The small files an operating system leaves behind, such as Thumbs.db and .DS_Store, are no longer handed in; how many were left out is counted."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A discovery worker's page shows what the worker was given: its settings, folders and secrets by state, and which types of data source it reads and why not the others."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A discovery worker that can't use its log folder says so on its page and takes no work until it can."
+     }
+    },
+    {
+     "kind": "fixed",
+     "text": {
+      "en": "A queue the database refuses to close three times is set aside, and the worker says so, instead of trying again without end."
+     }
+    }
+   ]
+  },
+  {
+   "version": "2026.47.3",
+   "date": "2026-11-18",
+   "notes": [
+    {
+     "kind": "new",
+     "text": {
+      "en": "Discovery finds the files of a file system and the tables of a PostgreSQL database, with their size, dates and owners."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A discovery worker takes a run's queue by itself as soon as it is free."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A folder or a schema that can't be listed is shown on the run with the reason, and nothing known inside it is taken as gone."
+     }
+    }
+   ]
+  }
+ ]
+}
