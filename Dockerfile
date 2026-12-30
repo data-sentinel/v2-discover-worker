@@ -1,4 +1,4 @@
-# Data Sentinel discovery worker (V2) - to the worker core standard 2026-48-37 and its changes 2026-49-105
+# Data Sentinel discovery worker (V2) - to the worker core standard 2026-48-37 and its changes, the last of them 2026-49-342
 FROM python:3.13-slim-trixie
 
 ARG DS_UID=10001
@@ -17,7 +17,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
-COPY main.py ds_discover.py ds_connect_lib.py read_access*.py walk_*.py release_notes.json ./
+COPY main.py ds_discover.py ds_connect_lib.py read_*.py walk_*.py release_notes.json ./
 
 RUN groupadd --gid ${DS_GID} sentinel \
  && useradd --uid ${DS_UID} --gid ${DS_GID} --no-create-home --shell /usr/sbin/nologin sentinel \

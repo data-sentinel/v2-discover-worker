@@ -6,6 +6,7 @@
 #       types()        the registry: which source types have a connector, and which can run in this image
 #       connect()      reach the host, sign in once, return a handle (a context manager)
 #       check()        connect, one minimal read, close -> CheckResult; never raises
+#       check_tenant() a Microsoft tenant: its sign-in and what its app may read -> TenantResult; never raises (2026.53.1)
 #       precheck()     the not_checkable answers, decided without a connection
 #       message()      the catalogue's sentence for a code and its parameters
 #       catalogue()    the message catalogue as data (the app's translations follow it)
@@ -58,10 +59,30 @@
 #                              retry_after in service_error when it gives up; handle.token_for(resource) on the Entra types;
 #                              handle.as_user(email) on gmail and gdocs; optional permissions in types() (Teams chats);
 #                              a handle used from several threads is tested. Nothing that 2026.47.2 had changes.
-__version__ = '2026.47.4'    # sqlserver2008 (Kevin, 13 November: legacy, but customers have it): SQL Server 2008 and
+#__version__ = '2026.47.4'   # sqlserver2008 (Kevin, 13 November: legacy, but customers have it): SQL Server 2008 and
 #                              2008 R2 through pymssql and the FreeTDS and OpenSSL 1.1.1 its wheel carries, with the old
 #                              TLS those servers need set for that one server, in a FreeTDS section kept in memory -
 #                              never for the process, never on disk. Same keys and codes as sqlserver; 20 types.
+#__version__ = '2026.53.1'   # Microsoft's clouds and tenants (architect's note 2026-49-391; the list approved by Kevin,
+#                              29 December). All of it hangs on one new key, 'cloud', on sharepoint, onedrive, msoutlook
+#                              and fabric: it decides the sign-in and every address, base_url is neither needed nor read,
+#                              and no message carries the tenant's ID, the app's ID or Microsoft's own text.
+#                              check_tenant(): the tenant's own state and its five services, with every missing need.
+#                              Fabric's three answers. handle.cloud. Nine messages more: 50 codes.
+#                              'python ds_connect_lib.py tenant': a tenant checked by hand. A connection without
+#                              'cloud' gets the answers of 2026.47.4, word for word.
+#__version__ = '2026.53.3'   # Fabric's SQL endpoint (architect's note 2026-49-398, approved by Kevin, 29 December):
+#                              handle.open_sql(server, database) on a fabric handle that names its cloud, with a token of the
+#                              same app; needs what sqlserver needs, pyodbc and ODBC Driver 18. With a 'cloud', every call to
+#                              Microsoft carries the name it asks for, ISV|DataSentinel|Vantage/<this version>. Promised: a
+#                              caller's hook on the session's answers is called, and what it raises comes out as it is. No new
+#                              code: 50 as before.
+__version__ = '2026.53.4'    # two faults mended, nothing new (architect's note 2026-49-418, approved by Kevin, 29 December).
+#                              pyodbc's pooling is off before pyodbc is asked anything, the list of drivers included: its first
+#                              answer settles pooling for the process, and until now that came first. A closed connection to a
+#                              SQL Server or to Fabric's SQL endpoint stayed open there, and a second app that opened the same
+#                              endpoint and database could be given the first one's. And a wait that a 429 or a 503 asks for is
+#                              300 seconds at most without 'retries' too.
 
 import os
 import re
@@ -343,6 +364,16 @@ def _need(module_name, pip_name):
         raise RuntimeError("driver '" + module_name + "' not installed - pip install " + pip_name)
 
 
+def _unpooled(pyodbc):
+    """pyodbc with its pooling off. Every way to pyodbc in this library goes through here, before pyodbc is asked
+    anything: its first answer, the list of drivers included, settles pooling for the whole process, and setting it
+    later does nothing. With pooling on, unixODBC keeps a closed connection open and signed in, and gives it to the
+    next one with the same connection string. A token isn't in that string: the next one may be another app's.
+    A process that asks pyodbc something before it asks this library has to set pyodbc.pooling = False itself."""
+    pyodbc.pooling = False
+    return pyodbc
+
+
 @contextmanager
 def db_connection(conn_def):
     """One live connection to the external database, closed on exit.
@@ -392,7 +423,7 @@ def db_connection(conn_def):
             _cur.fetchone()
             _cur.close()
         elif _t == "sqlserver":
-            pyodbc = _need("pyodbc", "pyodbc")
+            pyodbc = _unpooled(_need("pyodbc", "pyodbc"))
             _tsc = "YES" if str(conn_def.get("certificatetrust") or "").strip().lower() in ("yes", "true", "1") else "NO"
             _odbc = ("DRIVER={ODBC Driver 18 for SQL Server};"
                      "SERVER=" + conn_def["host"] + "," + str(conn_def["port"]) + ";"
@@ -476,10 +507,12 @@ STEP_LOOKUP_SEC = 5                 # name lookup
 STEP_TCP_SEC = 10                   # TCP connection
 STEP_TOKEN_SEC = 10                 # a token request
 STEP_CALL_SEC = 15                  # one API call, one statement, one driver sign-in
-RETRY_WAIT_MAX_SEC = 300            # connect(..., retries=N): the longest a Retry-After is waited for, once
+RETRY_WAIT_MAX_SEC = 300            # the longest a Retry-After is waited for, once, with connect's 'retries' or without
 _CLEANUP_MARGIN_SEC = 1.0           # the library answers this much before the caller's own limit of the same length
 
 _APP_NAME = "Data Sentinel"         # what a DBA sees as the client's name
+# what Microsoft asks a vendor's app to call itself: it names the app by it when it slows one down (2026.53.3)
+_MICROSOFT_APP_NAME = "ISV|DataSentinel|Vantage/" + __version__
 _ODBC_DRIVER = "ODBC Driver 18 for SQL Server"
 
 # ---------------------------------------------------------------------------
@@ -538,11 +571,23 @@ _CATALOGUE = (
     # --- added by 2026.47.2 (architect's reply 2026-46-33)
     ("no_reply",                "unreachable",   "Connected to {host}, but it didn't answer within {s} seconds", ("host", "s")),
     ("root_not_mounted",        "not_checkable", "The worker that runs checks doesn't have {root} mounted, so it can't check this data source", ("root",)),
+    # --- added by 2026.53.1: Microsoft's clouds and tenants. Only a connection with 'cloud' gets one of these, and
+    #     none of them carries the tenant's ID or the app's
+    ("tenant_app_not_found",    "unreachable",   "Sign-in failed: this tenant has no app with this client ID", ()),
+    ("tenant_id_not_found",     "unreachable",   "Sign-in failed: this Microsoft cloud has no tenant with this ID", ()),
+    ("tenant_other_cloud",      "unreachable",   "Sign-in failed: the tenant is in another Microsoft cloud than the one chosen", ()),
+    ("app_disabled",            "unreachable",   "Sign-in failed: the app is disabled in this tenant", ()),
+    ("signin_blocked",          "unreachable",   "Sign-in failed: a Conditional Access policy of the tenant blocks the app", ()),
+    ("service_absent",          "unreachable",   "Signed in, but this tenant doesn't have {service}", ("service",)),
+    ("service_not_checkable",   "not_checkable", "{service} can't be checked in this Microsoft cloud yet", ("service",)),
+    ("fabric_setting_off",      "unreachable",   "Signed in, but Fabric refused the app: its setting for service principals is off, or doesn't include this app", ()),
+    ("fabric_no_workspace",     "unreachable",   "Signed in, but the app has a role in no Fabric workspace", ()),
 )
 _BY_CODE = {_c[0]: _c for _c in _CATALOGUE}
 
 CheckResult = namedtuple("CheckResult", "status ms code params message")
 TypeInfo = namedtuple("TypeInfo", "checkable available missing secret_keys permissions optional", defaults=(None,))
+TenantResult = namedtuple("TenantResult", "status ms code params message services")
 # 'optional': permissions a walk may need for an option of its own that the check doesn't ask about (2026.47.3),
 # so the app can tell the administrator. Read the fields by name: more may be added.
 
@@ -682,6 +727,8 @@ class _Ctx(object):
         self.checking = True            # False for connect(): the limits then end with the sign-in
         self.cap = None                 # the limit of the step now running, in seconds
         self.retries = 0                # connect(..., retries=N): how often a 429 or 503 is tried again on a long walk
+        self.cloud = None               # the Microsoft cloud the connection names (a _Cloud), or None (2026.53.1)
+        self.trace = None               # a list: every HTTP answer's status and error code, for the check by hand
 
     def left(self):
         return self.t_end - time.monotonic()
@@ -931,11 +978,22 @@ class Handle(object):
         handle.as_user(email)            gmail, gdocs: a bearer with the same scopes acting as that user
         handle.base_url, .site_host, .roles, .shown_host, .repository_id, .scopes
                                          where the type has them (None or absent where it hasn't)
+        handle.cloud                     sharepoint, onedrive, msoutlook, fabric: the Microsoft cloud the connection
+                                         names ('worldwide', 'us_gcc_high', 'us_dod', 'china'), None when it names
+                                         none; base_url is then that cloud's, and site_host is None (2026.53.1)
+        handle.open_sql(server, database, timeout=30)
+                                         fabric with a 'cloud', None on any other: a connection to a lakehouse's or a
+                                         warehouse's SQL endpoint, signed in as the same app. It returns a Handle of its
+                                         own, whose .client is pyodbc's connection. See _fabric_open_sql (2026.53.3)
+        handle.client.hooks["response"]  the session's own hooks. Promised (2026.53.3): a function put there is called
+                                         with every answer, a sign-in's and one that is tried again included, before
+                                         this library looks at it; and an exception of the caller's own that it raises
+                                         comes out of call, token, token_for and open_sql as it is
         handle.http                      kept for code written on 2026.47.2; handle.call is the same call
     Threads: an HTTP handle may be used from several threads at once (the bearer has a lock,
     the connection pool keeps 10 connections per host; more threads wait for one, they don't
-    fail), and so may a mongo handle. A database handle (postgres, sqlserver, oracle_*) is one
-    per thread."""
+    fail), and so may a mongo handle. A database handle (postgres, sqlserver, oracle_*, and what
+    open_sql returns) is one per thread; open_sql itself may be called from several."""
 
     def __init__(self, source_type, client, closer=None, **extra):
         self.source_type = source_type
@@ -1009,7 +1067,7 @@ def _odbc_missing():
     if not _module_present("pyodbc"):
         return "pyodbc"
     try:
-        _names = importlib.import_module("pyodbc").drivers()
+        _names = _unpooled(importlib.import_module("pyodbc")).drivers()
     except Exception:
         return "unixODBC"
     return None if _ODBC_DRIVER in _names else _ODBC_DRIVER
@@ -1097,8 +1155,12 @@ def _is_empty(value):
 
 
 def _require_complete(connector, connection):
-    """A required value that is missing ends the check before anything is contacted."""
+    """A required value that is missing ends the check before anything is contacted. With a
+    'cloud', the addresses are the cloud's and base_url isn't asked for (2026.53.1)."""
+    _by_cloud = _names_cloud(connector.source_type, connection)
     for _key, _required, _default in connector.fields:
+        if _by_cloud and _key == "base_url":
+            continue
         if _required and _is_empty(connection.get(_key)):
             raise ConnectError("connection_incomplete", {"key": _key})
 
@@ -1164,8 +1226,11 @@ def _prepare(source_type, connection, timeout, file_roots, ca_file, proxy):
     if _connector is None:
         raise ConnectError("not_checkable")
     _c = dict(connection) if isinstance(connection, dict) else {}
-    _secrets = _secret_values(_connector.secret_keys, _c)
-    return _connector, _c, _Ctx(_st, _c, timeout, file_roots, ca_file, proxy, _secrets)
+    _cloud = _cloud_named(_c.get("cloud")) if _names_cloud(_st, _c) else None
+    _secrets = _secret_values(_connector.secret_keys + (_TENANT_IDS if _cloud else ()), _c)
+    _ctx = _Ctx(_st, _c, timeout, file_roots, ca_file, proxy, _secrets)
+    _ctx.cloud = _cloud
+    return _connector, _c, _ctx
 
 
 def _safe_error(exc, secrets):
@@ -1201,6 +1266,7 @@ def connect(source_type, connection, *, timeout=DEFAULT_TIMEOUT_SEC, file_roots=
                       when it doesn't say; when it gives up, service_error's params carry 'retry_after',
                       the seconds the server last asked for. 0 (the default, and always for check()):
                       one retry, only when Retry-After says and the wait fits in the time that's left
+                      (on the handle no time limit runs, so there it waits 5 minutes at most)
 
     Raises ConnectError(code, params) on failure; nothing else, and never with a secret."""
     _err = None
@@ -1256,10 +1322,69 @@ def check(source_type, connection, *, timeout=DEFAULT_TIMEOUT_SEC, file_roots=No
     return CheckResult(_status, _ms, _err.code, _params, _message)
 
 
+def check_tenant(connection, *, timeout=DEFAULT_TIMEOUT_SEC, ca_file=None, proxy=None):
+    """A Microsoft tenant, checked as one thing: does the app sign in, and what may it read?
+    Returns a TenantResult; never raises (2026.53.1).
+
+        connection    {'tenant_id', 'cloud', 'client_id', 'client_secret'}; cloud is 'worldwide',
+                      'us_gcc_high', 'us_dod' or 'china'
+
+        status, ms, code, params, message
+                      the tenant's own state, as check()'s: 'reachable' when Microsoft signs the
+                      app in, whatever it may read
+        services      None when the sign-in failed: nothing was looked at. Otherwise five dicts,
+                      always in this order: 'entra' (the directory), 'sharepoint', 'onedrive',
+                      'msoutlook', 'fabric':
+            service   its key
+            state     'ready'
+                      'not_ready'    a need is missing, or the service refuses
+                      'not_checked'  the check couldn't find out; the code says why
+            needs     [{'name', 'met', 'by'}], every need whether met or not. met is None when it can't be
+                      known. by is the permission that meets it when it isn't the one named
+            count     fabric when it is ready: the workspaces the app has a role in, None when its list broke
+                      off half way. None for the others
+            code, params, text      None when ready, otherwise why
+
+    Two sign-ins (Microsoft Graph, and Fabric once the first has succeeded: a wrong secret is tried
+    once) and at most four small reads: one person, one group, the root site, the list of workspaces.
+    No value of the tenant is in the result: not its ID, not the app's, and none of Microsoft's text."""
+    return _check_tenant(connection, timeout, ca_file, proxy)
+
+
 # ===========================================================================
 # CONNECTORS
 # ===========================================================================
 _GRAPH_DEFAULT = "https://graph.microsoft.com"
+
+# ---------------------------------------------------------------------------
+# Microsoft's clouds (2026.53.1). A connection of these types that names its cloud gets every
+# address from here. A token of one cloud is no good in another, so the three go together.
+# fabric is None where Microsoft names no address for its API.
+# sql is what a token for Fabric's SQL endpoint is asked for, and sql_hosts how the endpoint's address ends: the token
+# is good for every SQL database of the tenant that knows the app, so it is handed to no other address (2026.53.3).
+# ---------------------------------------------------------------------------
+_Cloud = namedtuple("_Cloud", "name authority graph fabric sql sql_hosts")
+_CLOUDS = {_x.name: _x for _x in (
+    _Cloud("worldwide", "https://login.microsoftonline.com", _GRAPH_DEFAULT, "https://api.fabric.microsoft.com",
+           "https://database.windows.net", (".fabric.microsoft.com", ".pbidedicated.windows.net")),
+    _Cloud("us_gcc_high", "https://login.microsoftonline.us", "https://graph.microsoft.us", "https://highapi.fabric.microsoft.us",
+           "https://database.usgovcloudapi.net", (".fabric.microsoft.us", ".pbidedicated.usgovcloudapi.net")),
+    _Cloud("us_dod", "https://login.microsoftonline.us", "https://dod-graph.microsoft.us", None, None, ()),
+    _Cloud("china", "https://login.chinacloudapi.cn", "https://microsoftgraph.chinacloudapi.cn", None, None, ()),
+)}
+_CLOUD_TYPES = ("sharepoint", "onedrive", "msoutlook", "fabric")
+_TENANT_IDS = ("tenant_id", "client_id")        # with a cloud these two leave in no message either
+
+
+def _names_cloud(source_type, connection):
+    return source_type in _CLOUD_TYPES and not _is_empty(connection.get("cloud"))
+
+
+def _cloud_named(value):
+    _cloud = _CLOUDS.get(str(value).strip().lower())
+    if _cloud is None:
+        raise ConnectError("unexpected", {"reason": "the connection names a Microsoft cloud this library doesn't know"})
+    return _cloud
 
 # ---------------------------------------------------------------------------
 # postgres
@@ -1456,8 +1581,7 @@ def _mssql_error(exc, c, ctx, shown, port):
 
 
 def _mssql_open(c, ctx):
-    pyodbc = ctx.driver("pyodbc")
-    pyodbc.pooling = False              # nothing shared between two data sources, not even by the driver manager
+    pyodbc = _unpooled(ctx.driver("pyodbc"))        # nothing shared between two data sources, not even by the driver manager
     _host = str(c["host"]).strip()
     _shown = _bare_host(_host)
     _named = "\\" in _host
@@ -2017,7 +2141,7 @@ class _Http(object):
         self.ctx = ctx
         self.session = self.requests.Session()
         self.session.trust_env = False                      # no proxy, no bundle, no .netrc from the environment
-        self.session.headers["User-Agent"] = "DataSentinel-connect/" + __version__
+        self.session.headers["User-Agent"] = _MICROSOFT_APP_NAME if ctx.cloud is not None else "DataSentinel-connect/" + __version__
         self.verify = bool(verify)
         self.session.verify = (ctx.ca_file or _system_ca_file() or True) if self.verify else False
 
@@ -2094,6 +2218,8 @@ class _Http(object):
             if _err is not None:
                 raise _err
             _status = _resp.status_code
+            if self.ctx.trace is not None:
+                self.ctx.trace.append(_answer_seen(self.ctx, method, url, _resp))
             if _status in (429, 503):
                 _wait = self._retry_after(_resp)
                 if _wait is not None:
@@ -2106,7 +2232,7 @@ class _Http(object):
                         _wait = min(_wait, RETRY_WAIT_MAX_SEC)
                     if _wait is not None and _wait <= self.ctx.left() - 1.0:
                         _tries += 1
-                        time.sleep(_wait)
+                        time.sleep(min(_wait, RETRY_WAIT_MAX_SEC))
                         continue
             if _status >= 500 or _status == 429:
                 _params = {"host": _shown, "status": _status, "status_text": _status_text(_status)}
@@ -2136,6 +2262,26 @@ def _json_body(resp):
         return _b if isinstance(_b, dict) else {}
     except Exception:
         return {}
+
+
+_ANSWER_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{1,79}$")
+
+
+def _answer_seen(ctx, method, url, resp):
+    """One answer for the check by hand: (method, host, path, status, codes). The codes are the service's own
+    words for an error, such as 'Unauthorized' or 'AADSTS7000215': single words, never a sentence of its text."""
+    _u = urllib.parse.urlsplit(url)
+    _path = "/oauth2/v2.0/token" if _u.path.endswith("/oauth2/v2.0/token") else _u.path
+    _body = _json_body(resp) if resp.status_code != 200 else {}
+    _error = _body.get("error")
+    _found = ["AADSTS" + str(_n) for _n in (_body.get("error_codes") or []) if str(_n).isdigit()]
+    _found += [_error.get("code") if isinstance(_error, dict) else _error, _body.get("errorCode"),
+               resp.headers.get("x-ms-public-api-error-code"), resp.headers.get("X-PowerBI-Error-Info")]
+    _codes = []
+    for _v in _found:
+        if isinstance(_v, str) and _ANSWER_CODE_RE.match(_v) and _v not in _codes and _scrub(_v, ctx.secrets) == _v:
+            _codes.append(_v)
+    return method, _u.hostname, _scrub(_path, ctx.secrets), resp.status_code, _codes
 
 
 def _jwt_claims(token):
@@ -2231,6 +2377,8 @@ def _entra_fetch(ctx, http, c, authority, resource):
         raise ConnectError("secret_wrong")
     if "7000222" in _codes:
         raise ConnectError("secret_expired")
+    if ctx.cloud is not None:
+        raise _cloud_signin_error(ctx, _codes, _resp.status_code, resource)
     if "700016" in _codes:
         raise ConnectError("app_not_found", {"client_id": c.get("client_id"), "tenant_id": c.get("tenant_id")})
     if _codes & {"90002", "900023", "900021"}:
@@ -2238,6 +2386,26 @@ def _entra_fetch(ctx, http, c, authority, resource):
     raise ConnectError("unexpected", {"reason": _reason(
         _description or ("the token request answered " + str(_resp.status_code) + " " + _status_text(_resp.status_code)),
         ctx.secrets)})
+
+
+def _cloud_signin_error(ctx, codes, status, resource):
+    """Why Entra gave no token, for a connection that names its cloud (2026.53.1): no ID in it, and of
+    Microsoft's answer only the number, because its text can hold both IDs."""
+    if "700016" in codes:
+        return ConnectError("tenant_app_not_found")
+    if codes & {"90038", "900439", "900432", "900382"}:
+        return ConnectError("tenant_other_cloud")
+    if codes & {"90002", "900023", "900021"}:
+        return ConnectError("tenant_id_not_found")
+    if "7000112" in codes:
+        return ConnectError("app_disabled")
+    if "53003" in codes:
+        return ConnectError("signin_blocked")
+    if codes & {"500011", "500014", "650052"} and resource == ctx.cloud.fabric:
+        return ConnectError("service_absent", {"service": "Fabric"})
+    _numbers = sorted((_x for _x in codes if _x.isdigit()), key=int)
+    return ConnectError("unexpected", {"reason": "Microsoft's sign-in answered " + (
+        "AADSTS" + _numbers[0] if _numbers else str(status) + " " + _status_text(status))})
 
 
 def _entra_bearer(ctx, http, c, authority, resource):
@@ -2286,7 +2454,8 @@ def _unexpected_answer(ctx, resp, what):
 # ---------------------------------------------------------------------------
 # sharepoint, onedrive, msoutlook, teams (Microsoft Graph)
 #   sign-in: an Entra token for the Graph endpoint, holding every permission the scanner needs
-#   read:    sharepoint  the root site of base_url's host (Sites.Selected only: the token is the pass)
+#   read:    sharepoint  the root site of base_url's host, or with a 'cloud' the tenant's own root site
+#                        (Sites.Selected only: the token is the pass)
 #            onedrive, msoutlook  one user id          teams  one team id
 #   Permissions are application permissions. Each entry lists the least one first, then
 #   the wider ones that also satisfy it; the first name is what a failure reports.
@@ -2309,14 +2478,16 @@ _TEAMS_FILTER = "resourceProvisioningOptions/Any(x:x eq 'Team')"
 def _graph_open_for(source_type):
     def _sign_in(c, ctx, http):
         _site_host = None
-        if source_type == "sharepoint":
+        if ctx.cloud is not None:
+            _graph = ctx.cloud.graph
+        elif source_type == "sharepoint":
             _origin, _site_host, _full = _url_parts(c.get("base_url"))
             http.reach(_full)                               # the SharePoint host itself: a typing error is host_not_found
             _graph = _graph_for_sharepoint(_site_host)
         else:
             _graph, _ghost, _full = _url_parts(c.get("base_url") or _GRAPH_DEFAULT)
-        _graph_host = urllib.parse.urlsplit(_graph).hostname
-        _bearer = _entra_bearer(ctx, http, c, _entra_authority(_graph_host), _graph)
+        _authority = ctx.cloud.authority if ctx.cloud is not None else _entra_authority(urllib.parse.urlsplit(_graph).hostname)
+        _bearer = _entra_bearer(ctx, http, c, _authority, _graph)
         _claims = _jwt_claims(_bearer())
         _roles = None
         if isinstance(_claims, dict):
@@ -2326,8 +2497,17 @@ def _graph_open_for(source_type):
                     raise ConnectError("permission_missing", {"permission": _alternatives[0]})
         http.reach(_graph)
         return _http_handle(source_type, http, _bearer, base_url=_graph, roles=_roles, site_host=_site_host,
-                            token_for=_entra_token_for(ctx, http, c, _entra_authority(_graph_host)))
+                            cloud=ctx.cloud.name if ctx.cloud is not None else None,
+                            token_for=_entra_token_for(ctx, http, c, _authority))
     return _http_open(_sign_in)
+
+
+def _has_no_sharepoint(resp):
+    """Graph's answer on any site of a tenant without SharePoint: 400, 'Tenant does not have a SPO license.'"""
+    if resp.status_code != 400:
+        return False
+    _error = _json_body(resp).get("error")
+    return isinstance(_error, dict) and "spo license" in str(_error.get("message") or "").lower()
 
 
 def _graph_probe(handle, c, ctx):
@@ -2337,9 +2517,12 @@ def _graph_probe(handle, c, ctx):
         _site_roles = [_r for _r in (handle.roles or []) if _r.startswith("Sites.")]
         if _site_roles and all(_r == "Sites.Selected" for _r in _site_roles):
             return                      # which sites were granted is scope; the root site is often not one of them
-        _resp = _http.call("GET", _graph + "/v1.0/sites/" + handle.site_host, params={"$select": "id"},
+        _resp = _http.call("GET", _graph + "/v1.0/sites/" + (handle.site_host or "root"), params={"$select": "id"},
                            headers=handle.token.auth())
-        if _resp.status_code in (400, 404):
+        if handle.site_host is None:
+            if _has_no_sharepoint(_resp):
+                raise ConnectError("service_absent", {"service": "SharePoint"})
+        elif _resp.status_code in (400, 404):
             raise ConnectError("host_not_found", {"host": handle.site_host})
         _permission = "Sites.Read.All"
     elif _type == "teams":
@@ -2367,18 +2550,28 @@ for _t in ("sharepoint", "onedrive", "msoutlook", "teams"):
 
 # ---------------------------------------------------------------------------
 # dynamics, dataverse          read: WhoAmI
-# fabric                       read: the first page of workspaces (base_url with or without /v1)
+# fabric                       read: the first page of workspaces (base_url with or without /v1); with a
+#                              'cloud', those the app has a role in, and Fabric's three answers told apart
 #   sign-in: an Entra token for the environment (or the Fabric API) in base_url.
 #   What the app may read there is set inside the product, not in the token, so a
 #   403 on the read can't name a permission: no_read_service.
 # ---------------------------------------------------------------------------
 def _entra_api_open_for(source_type):
     def _sign_in(c, ctx, http):
-        _origin, _host, _full = _url_parts(c.get("base_url"))
+        if ctx.cloud is not None:                           # fabric only: dynamics and dataverse have an address of their own
+            if not ctx.cloud.fabric:
+                raise ConnectError("service_not_checkable", {"service": "Fabric"})
+            _origin, _host, _full = _url_parts(ctx.cloud.fabric)
+            _authority = ctx.cloud.authority
+        else:
+            _origin, _host, _full = _url_parts(c.get("base_url"))
+            _authority = _entra_authority(_host)
         http.reach(_full)
-        _bearer = _entra_bearer(ctx, http, c, _entra_authority(_host), _origin)
+        _bearer = _entra_bearer(ctx, http, c, _authority, _origin)
+        _token_for = _entra_token_for(ctx, http, c, _authority)
         return _http_handle(source_type, http, _bearer, base_url=_origin, shown_host=_host,
-                            token_for=_entra_token_for(ctx, http, c, _entra_authority(_host)))
+                            cloud=ctx.cloud.name if ctx.cloud is not None else None, token_for=_token_for,
+                            open_sql=_fabric_open_sql(ctx, _token_for) if ctx.cloud is not None else None)
     return _http_open(_sign_in)
 
 
@@ -2390,7 +2583,45 @@ def _dynamics_probe(handle, c, ctx):
     raise _read_denied(_resp, host=handle.shown_host) or _unexpected_answer(ctx, _resp, handle.shown_host)
 
 
+def _fabric_workspaces(ctx, http, bearer, origin, count_all):
+    """The workspaces the app has a role in: (how many, whether that is all of them). Fabric lists only what the
+    caller can open, asked here for those where it has a role, a page at a time; the next page's mark is sent as
+    it came, and always to this address. count_all False stops at the first page that has one.
+    A 401 or 403 to a token Microsoft has just given is Fabric's setting for service principals: off, or on for
+    a security group the app isn't in. Which of the two it is, Fabric doesn't say."""
+    _host = urllib.parse.urlsplit(origin).hostname
+    _count, _mark, _seen = 0, None, set()
+    while True:
+        _url = origin + "/v1/workspaces?roles=Admin,Member,Contributor,Viewer"
+        if _mark:
+            _url += "&continuationToken=" + urllib.parse.quote(_mark, safe="%")
+        try:
+            _resp = http.call("GET", _url, headers=bearer.auth())
+            if _resp.status_code in (401, 403):
+                raise ConnectError("fabric_setting_off")
+            _page = _json_body(_resp).get("value") if _resp.status_code == 200 else None
+            if not isinstance(_page, list):
+                raise _unexpected_answer(ctx, _resp, _host)
+        except ConnectError:
+            if _count:
+                return _count, False                        # it has a role; how many in all isn't known
+            raise
+        _count += len(_page)
+        _mark = str(_json_body(_resp).get("continuationToken") or "").strip()
+        if not _mark:
+            return _count, True
+        if _count and (_mark in _seen or not count_all):
+            return _count, False
+        if _mark in _seen:                                  # the same empty page again and again: nothing is known
+            raise ConnectError("unexpected", {"reason": _host + " gave its list of workspaces without an end"})
+        _seen.add(_mark)
+
+
 def _fabric_probe(handle, c, ctx):
+    if ctx.cloud is not None:
+        if not _fabric_workspaces(ctx, handle.http, handle.token, handle.base_url, False)[0]:
+            raise ConnectError("fabric_no_workspace")
+        return
     _resp = handle.http.call("GET", handle.base_url + "/v1/workspaces", headers=handle.token.auth())
     if _resp.status_code == 200:
         return
@@ -2402,6 +2633,252 @@ for _t in ("dynamics", "dataverse"):
               open_fn=_entra_api_open_for(_t), probe_fn=_dynamics_probe)
 _register("fabric", fields=_ENTRA_FIELDS, secret_keys=("client_secret",), needs=("http",),
           open_fn=_entra_api_open_for("fabric"), probe_fn=_fabric_probe)
+
+
+# ---------------------------------------------------------------------------
+# Fabric's SQL endpoint (2026.53.3): handle.open_sql() on a fabric handle that names its cloud.
+#   sign-in: a token of the same app, handed to ODBC Driver 18      read: none, the caller's own
+#   needs what sqlserver needs: types()["sqlserver"] says at start whether this image has it.
+# ---------------------------------------------------------------------------
+_SQL_PORT = 1433                        # Fabric's only one. No web proxy carries it
+_SQL_ACCESS_TOKEN = 1256                # SQL_COPT_SS_ACCESS_TOKEN: the driver takes the token before it connects
+
+
+def _fabric_sql_host(cloud, server):
+    """The endpoint's address as Fabric gives it, with or without 'tcp:' and the port. Any address that isn't
+    Fabric's in this cloud is refused before anything is asked or sent."""
+    _h = str(server or "").strip().lower()
+    _h = re.sub(r"[,:]" + str(_SQL_PORT) + "$", "", _h[4:] if _h.startswith("tcp:") else _h)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", _h) or not _h.endswith(cloud.sql_hosts):
+        raise ConnectError("unexpected", {"reason": "the address given for the SQL endpoint isn't one of Fabric's in this cloud"})
+    return _h
+
+
+def _fabric_sql_error(exc, ctx, host, database):
+    """Why the endpoint didn't open, in the codes sqlserver has. 18456 says two things to a token: rejected, or
+    taken and then no such database for this app; only its text tells which. Nothing of the text is passed on:
+    of an error this library doesn't know, the number."""
+    _text = " ".join(str(_a) for _a in getattr(exc, "args", ()) or (str(exc),))
+    _numbers = _ODBC_NATIVE_RE.findall(_text)
+    if "18456" in _numbers:
+        if "authentication was successful" in _text.lower():
+            return ConnectError("database_unavailable", {"host": host, "database": database})
+        return ConnectError("token_rejected")
+    _err = _mssql_error(exc, {"database": database}, ctx, host, _SQL_PORT)
+    if _err.code != "unexpected":
+        return _err
+    _state = str((getattr(exc, "args", None) or ("",))[0])
+    return ConnectError("unexpected", {"reason": "Fabric's SQL endpoint answered " + (
+        "error " + _numbers[0] if _numbers else "with ODBC state " + _state if re.fullmatch(r"[0-9A-Z]{5}", _state)
+        else "nothing the driver could read")})
+
+
+def _fabric_open_sql(ctx, token_for):
+    """handle.open_sql(server, database, timeout=30): a connection to the SQL endpoint of a lakehouse or a warehouse.
+
+        server      the endpoint's address as Fabric's API gives it (a lakehouse's sqlEndpointProperties.connectionString,
+                    a warehouse's connectionString)
+        database    the lakehouse's or the warehouse's name. Required: without one, Fabric opens 'master' and says nothing
+        timeout     seconds for the whole sign-in
+
+    Returns a Handle: .client is pyodbc's connection, in autocommit, with no limit on a statement (the caller's to set:
+    .client.timeout). Leaving its 'with' block closes it. It is the caller's own: one per thread, and closing the fabric
+    handle doesn't close it. A cursor's cancel() may come from another thread. The token is used to sign in and not
+    after: a connection outlives it.
+    Raises ConnectError with sqlserver's codes; checker_missing when the image has no pyodbc or no ODBC Driver 18."""
+    def open_sql(server, database, timeout=DEFAULT_TIMEOUT_SEC):
+        _sub = _Ctx("fabric", {}, timeout, None, ctx.ca_file, ctx.proxy, ctx.secrets)
+        _sub.cloud = ctx.cloud
+        _err = None
+        try:
+            return _fabric_sql_connect(_sub, token_for, server, database)
+        except (ConnectError, _StepTimeout) as _e:          # what a caller's hook raises isn't ours to change
+            _err = _safe_error(_e, ctx.secrets) or _sub.timed_out()
+        raise _err
+    return open_sql
+
+
+def _fabric_sql_connect(ctx, token_for, server, database):
+    import struct
+    _missing = _REQUIREMENTS["sqlserver"]()
+    if _missing:
+        raise ConnectError("checker_missing", {"component": _missing})
+    _host = _fabric_sql_host(ctx.cloud, server)
+    if _is_empty(database):
+        raise ConnectError("connection_incomplete", {"key": "database"})
+    _database = str(database)
+    pyodbc = _unpooled(ctx.driver("pyodbc"))        # unixODBC's pool doesn't tell two identities apart when they sign in by token
+    _reach(ctx, _host, _SQL_PORT)       # before the token is asked for: 1433 is what a customer's network stops first
+    _token = token_for(ctx.cloud.sql)().encode("utf-16-le")
+    _handed = [struct.pack("<I", len(_token)) + _token]
+    _cap = max(1, int(ctx.left()))
+    ctx.cap = _cap
+    _string = ";".join((                # UID, PWD and Authentication must not be there beside a token
+        "DRIVER={" + _ODBC_DRIVER + "}",
+        "SERVER=" + _odbc_value("tcp:" + _host + "," + str(_SQL_PORT)),
+        "DATABASE=" + _odbc_value(_database),
+        "Encrypt=yes",
+        "TrustServerCertificate=no",
+        "ConnectRetryCount=0",
+        "LoginTimeout=" + str(_cap),
+        "APP=" + _odbc_value(_MICROSOFT_APP_NAME))) + ";"
+    _err = None
+    try:
+        _conn = pyodbc.connect(_string, timeout=_cap, autocommit=True, attrs_before={_SQL_ACCESS_TOKEN: _handed[0]})
+    except Exception as _e:
+        _err = _fabric_sql_error(_e, ctx, _host, _database)
+    if _err is not None:
+        raise _err
+
+    def _close():
+        try:
+            _conn.close()
+        finally:
+            del _handed[:]              # the driver may look at the token's buffer for as long as the connection lives
+    return Handle("fabric", _conn, _close, shown_host=_host, port=_SQL_PORT, cloud=ctx.cloud.name)
+
+
+# ---------------------------------------------------------------------------
+# A Microsoft tenant's check (2026.53.1): what check_tenant() does.
+#   Each service with what it needs: the least permission first, which is the need's name,
+#   then the wider ones that also meet it.
+# ---------------------------------------------------------------------------
+_TENANT_SERVICES = (
+    ("entra", (_USER_READ, _GROUP_READ)),
+    ("sharepoint", _GRAPH_PERMISSIONS["sharepoint"]),
+    ("onedrive", (_FILES_READ, _USER_READ)),
+    ("msoutlook", (("Mail.Read", "Mail.ReadWrite"), _USER_READ)),
+)
+_TENANT_READS = {"person": "/v1.0/users?$select=id&$top=1", "group": "/v1.0/groups?$select=id&$top=1",
+                 "root site": "/v1.0/sites/root?$select=id"}
+_NETWORK_CODES = frozenset(("host_not_found", "no_answer", "refused", "tls_cert_expired", "tls_cert_untrusted",
+                            "tls_cert_mismatch", "tls_failed", "no_reply", "check_timeout"))
+# the check couldn't find out: not the same as a service that isn't ready
+_NOT_FOUND_OUT = _NETWORK_CODES | {"service_error", "unexpected", "service_not_checkable"}
+
+
+def _tenant_service(ctx, key, needs, err=None, count=None):
+    if err is None:
+        return {"service": key, "state": "ready", "needs": needs, "count": count, "code": None, "params": None, "text": None}
+    _err = _safe_error(err, ctx.secrets)
+    return {"service": key, "state": "not_checked" if _err.code in _NOT_FOUND_OUT else "not_ready", "needs": needs,
+            "count": count, "code": _err.code, "params": dict(_err.params),
+            "text": _scrub(message(_err.code, _err.params), ctx.secrets)}
+
+
+def _tenant_graph_services(ctx, http, bearer):
+    """The four services on Microsoft Graph, with one token. Each read is made once, only for a service whose
+    permissions are all there, and none is tried after the network failed: the others get the same answer."""
+    _graph = ctx.cloud.graph
+    _host = urllib.parse.urlsplit(_graph).hostname
+    _claims = _jwt_claims(bearer())
+    _roles = [str(_r) for _r in (_claims.get("roles") or [])] if isinstance(_claims, dict) else None
+    _done = {}
+    _net = {"reached": False, "down": None}
+
+    def _read(what):
+        if what not in _done:
+            _err = _net["down"]
+            if _err is None:
+                try:
+                    if not _net["reached"]:
+                        http.reach(_graph)
+                        _net["reached"] = True
+                    _resp = http.call("GET", _graph + _TENANT_READS[what], headers=bearer.auth())
+                    if _resp.status_code == 401:
+                        _err = ConnectError("token_rejected")
+                    elif _resp.status_code == 403:          # the token has the permission, and the service still refuses
+                        _err = ConnectError("no_read_service", {"host": _host})
+                    elif _has_no_sharepoint(_resp):
+                        _err = ConnectError("service_absent", {"service": "SharePoint"})
+                    elif _resp.status_code != 200:
+                        _err = _unexpected_answer(ctx, _resp, _host)
+                except ConnectError as _e:
+                    _err = _e
+                    if _e.code in _NETWORK_CODES:
+                        _net["down"] = _e
+            _done[what] = _err
+        return _done[what]
+
+    _out = []
+    for _key, _wanted in _TENANT_SERVICES:
+        if _roles is None:
+            _out.append(_tenant_service(ctx, _key, [{"name": _a[0], "met": None, "by": None} for _a in _wanted],
+                                        ConnectError("unexpected", {"reason": "Microsoft's token doesn't show the app's permissions"})))
+            continue
+        _needs = []
+        for _alternatives in _wanted:
+            _by = next((_a for _a in _alternatives if _a in _roles), None)
+            _needs.append({"name": _alternatives[0], "met": _by is not None, "by": _by if _by != _alternatives[0] else None})
+        _missing = next((_n["name"] for _n in _needs if not _n["met"]), None)
+        if _missing is not None:
+            _err = ConnectError("permission_missing", {"permission": _missing})
+        elif _key == "entra":
+            _err = _read("person") or _read("group")
+        elif _key == "sharepoint":
+            _sites = [_r for _r in _roles if _r.startswith("Sites.")]
+            _err = None if all(_r == "Sites.Selected" for _r in _sites) else _read("root site")
+        else:
+            _err = _read("person")
+            _site = _done.get("root site")
+            if _err is None and _key == "onedrive" and _site is not None and _site.code == "service_absent":
+                _err = ConnectError("service_absent", {"service": "OneDrive"})     # a person's drive is a SharePoint site
+        _out.append(_tenant_service(ctx, _key, _needs, _err))
+    return _out
+
+
+def _tenant_fabric_service(ctx, http, c):
+    _setting = _role = _count = _err = None
+    if not ctx.cloud.fabric:
+        _err = ConnectError("service_not_checkable", {"service": "Fabric"})
+    else:
+        try:
+            http.reach(ctx.cloud.fabric)
+            _bearer = _entra_bearer(ctx, http, c, ctx.cloud.authority, ctx.cloud.fabric)
+            _found, _all = _fabric_workspaces(ctx, http, _bearer, ctx.cloud.fabric, True)
+            _setting, _role = True, _found > 0
+            _count = _found if _found and _all else None
+            if not _found:
+                _err = ConnectError("fabric_no_workspace")
+        except ConnectError as _e:
+            _err = _e
+            if _e.code == "fabric_setting_off":
+                _setting = False
+    return _tenant_service(ctx, "fabric", [{"name": "fabric_api_setting", "met": _setting, "by": None},
+                                           {"name": "workspace_role", "met": _role, "by": None}], _err, _count)
+
+
+def _check_tenant(connection, timeout, ca_file, proxy, trace=None):
+    _t0 = time.monotonic()
+    _secrets = ()
+    try:
+        _m = _REQUIREMENTS["http"]()
+        if _m:
+            raise ConnectError("checker_missing", {"component": _m})
+        _c = dict(connection) if isinstance(connection, dict) else {}
+        for _key in ("tenant_id", "cloud", "client_id", "client_secret"):
+            if _is_empty(_c.get(_key)):
+                raise ConnectError("connection_incomplete", {"key": _key})
+        _secrets = _secret_values(("client_secret",) + _TENANT_IDS, _c)
+        _ctx = _Ctx("ms_tenant", _c, timeout, None, ca_file, proxy, _secrets)
+        _ctx.cloud = _cloud_named(_c["cloud"])
+        _ctx.trace = trace
+        _http = _Http(_ctx)
+        try:
+            _bearer = _entra_bearer(_ctx, _http, _c, _ctx.cloud.authority, _ctx.cloud.graph)
+            _services = _tenant_graph_services(_ctx, _http, _bearer)
+            _services.append(_tenant_fabric_service(_ctx, _http, _c))
+        finally:
+            _http.close()
+        return TenantResult("reachable", int((time.monotonic() - _t0) * 1000), None, None, None, _services)
+    except Exception as _e:
+        try:
+            _err = _safe_error(_e, _secrets) or ConnectError("check_timeout", {"s": timeout})
+        except Exception:
+            _err = ConnectError("unexpected", {"reason": "the failure could not be described"})
+    _params = dict(_err.params)
+    return TenantResult(_err.status, None if _err.status == "not_checkable" else int((time.monotonic() - _t0) * 1000),
+                        _err.code, _params, _scrub(message(_err.code, _params), _secrets), None)
 
 
 # ---------------------------------------------------------------------------
@@ -2958,7 +3435,70 @@ def from_legacy(source_type, v1_connection):
 # ---------------------------------------------------------------------------
 # What this image can check:  python ds_connect_lib.py
 # ---------------------------------------------------------------------------
+# ===========================================================================
+# A tenant checked by hand (2026.53.1):   python ds_connect_lib.py tenant
+#   For a person at a machine that reaches Microsoft. It asks for the four values, shows none of the
+#   three that are the tenant's as they are typed, and keeps nothing. What it prints has no value of
+#   the tenant in it: states, needs, counts, and the codes Microsoft answered with.
+# ===========================================================================
+_SERVICE_WORDS = {"entra": "Directory", "sharepoint": "SharePoint", "onedrive": "OneDrive", "msoutlook": "Exchange",
+                  "fabric": "Fabric"}
+_ID_FORM_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+def _tenant_lines(result, trace):
+    """What the check by hand prints: a list of lines."""
+    _words = {"ready": "ready", "not_ready": "not ready", "not_checked": "not checked"}
+    _out = ["Tenant       " + result.status.replace("_", " ") + ("" if result.ms is None else "  (" + str(result.ms) + " ms)")]
+    if result.code:
+        _out.append("             " + result.code + ": " + str(result.message))
+    for _s in result.services or ():
+        _out.append(_SERVICE_WORDS[_s["service"]].ljust(13) + _words[_s["state"]]
+                    + ("" if _s["count"] is None else ", workspaces: " + str(_s["count"])))
+        if _s["code"]:
+            _out.append("             " + _s["code"] + ": " + str(_s["text"]))
+        for _n in _s["needs"]:
+            _met = "not known" if _n["met"] is None else "met" if _n["met"] else "missing"
+            _out.append("             " + _met.ljust(11) + _n["name"] + (", by " + _n["by"] if _n["by"] else ""))
+    _out.append("")
+    _out.append("What Microsoft answered")
+    for _method, _host, _path, _status, _codes in trace:
+        _out.append("  " + " ".join([_method.ljust(4), str(_host) + _path, str(_status)] + _codes))
+    if not trace:
+        _out.append("  nothing: no call got an answer")
+    return _out
+
+
+def _tenant_by_hand(ask=input, ask_hidden=None, say=print, terminal=None):
+    import sys
+    if ask_hidden is None:
+        from getpass import getpass as ask_hidden
+    if not (sys.stdin.isatty() if terminal is None else terminal):
+        say("This asks for a secret, so it needs a terminal. With docker: docker run --rm -it ...")
+        return 2
+    say("ds_connect_lib " + __version__ + ": a Microsoft tenant, checked by hand")
+    say("The two IDs and the secret aren't shown as you type or paste them, and nothing is kept.")
+    say("")
+    _c = {"cloud": str(ask("Cloud (" + ", ".join(_CLOUDS) + ") [worldwide]: ") or "").strip() or "worldwide"}
+    for _key, _label in (("tenant_id", "Tenant ID"), ("client_id", "Client ID"), ("client_secret", "Client secret")):
+        _c[_key] = str(ask_hidden(_label + ": ") or "").strip()
+        say("  " + str(len(_c[_key])) + " characters" + (
+            "" if _key == "client_secret" or _ID_FORM_RE.match(_c[_key]) else ", which isn't the form of an ID"))
+    _proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    _trace = []
+    _result = _check_tenant(_c, DEFAULT_TIMEOUT_SEC, None, {
+        "https": _proxy, "no_proxy": os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""} if _proxy else None, _trace)
+    _c.clear()
+    say("")
+    for _line in _tenant_lines(_result, _trace):
+        say(_line)
+    return 0 if _result.status == "reachable" else 1
+
+
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:2] == ["tenant"]:
+        _sys.exit(_tenant_by_hand())
     print("ds_connect_lib " + __version__)
     for _name, _info in sorted(types().items()):
         print("  " + _name.ljust(16) + ("available" if _info.available else "missing: " + str(_info.missing)))

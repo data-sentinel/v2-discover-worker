@@ -1,8 +1,8 @@
 # ds_discover.py - Data Sentinel discovery worker, Vantage (V2)
 #
 # Walks a data source and hands in what it finds, for one run's discovery queue at a time.
-# Built to the worker core standard 2026-48-37 with its changes 2026-49-105, 2026-49-187 and 2026-49-222, on contract
-# 2026.48.60.37 (db 2026-48-38) and connection library 2026.47.4. The worker takes its work: an idle worker asks the database
+# Built to the worker core standard 2026-48-37 with its changes 2026-49-105, 2026-49-187, 2026-49-222 and 2026-49-342, on
+# contract 2026.48.60.41 (db 2026-48-42) and connection library 2026.53.4. The worker takes its work: an idle worker asks the database
 # for a queue of its type; nothing calls it. Signs in only through ds_connect_lib.
 #
 # Layout of this file
@@ -19,6 +19,9 @@
 #  11  main                uvicorn, SIGTERM
 #      the walks           walk_directory.py, walk_postgres.py, ... (one module a family)
 #      who can open it     read_access.py (a file system's lists, and the hand-in's bookkeeping), read_access_pg.py
+#      Microsoft's cloud   walk_drives.py (SharePoint and OneDrive), walk_mail.py (Exchange), read_cloud.py (what the two share),
+#                          read_graph.py (asking Microsoft), read_access_graph.py (who can open a file there),
+#                          read_directory.py (a tenant's people and groups)
 #      release_notes.json  what each version changed, for the people who use the product
 #
 #__version__ = '2026.47.1'   # first hand-off: the service, the queue half, the hand-in, directory and postgres (steps 2-7)
@@ -27,7 +30,9 @@
 #__version__ = '2026.47.4'   # architect 2026-47-34: DS_POLL_SEC to 20, ask at once when a queue ends, asks on /status
 #__version__ = '2026.50.1'   # architect 2026-49-106: measured and cleaned; the standard 2026-48-37 + 2026-49-105 (the report, the heartbeat constant, a folder it can't use, a queue set aside); the files an operating system leaves behind
 #__version__ = '2026.52.1'   # architect 2026-49-331: who can open each object; the standard's changes 2026-49-187 and 2026-49-222 (release notes, a log for each run, stopped, a place it stops in three times)
-__version__ = '2026.52.1'
+#__version__ = '2026.53.1'   # architect 2026-49-399: SharePoint and OneDrive, and the tenant's people and groups; worker groups (the standard 2026-49-342)
+#__version__ = '2026.53.2'   # architect 2026-49-416: the messages of Exchange Online's mailboxes; another sentence for sites_not_named
+__version__ = '2026.53.2'
 
 import asyncio
 import contextvars
@@ -55,8 +60,9 @@ import read_access as ra
 WORKER_TYPE = "discover"
 STAGE = "discover"
 
-STANDARD = "2026-49-222"     # the edition of the worker core standard this build follows (2026-48-37 and its changes)
+STANDARD = "2026-49-342"     # the edition of the worker core standard this build follows (2026-48-37 and its changes)
 ACCESS_CONTRACT = (2026, 48, 60, 37)     # who can open an object is handed in from this edition of the contract on
+PLACES_CONTRACT = (2026, 48, 60, 41)     # Microsoft's cloud: places, their markers, a tenant's directory, a run that ends at once
 RENEW_SEC = 30               # the contract: renew every 30 seconds
 HEARTBEAT_SEC = 30           # the standard 2026-49-105 §2: a constant, not a setting
 FOLDER_RECHECK = (5, 15, 30) # a folder it can't use: checked again after these seconds, then every CONTRACT_SEC
@@ -73,6 +79,12 @@ HANDIN_CALL_SEC = 180
 HANDIN_REFUSALS_MAX = 3      # an unknown refusal of a hand-in, three times running, is the worker's fault
 REPORT_MAX_CHARS = 64000     # the standard §18.2
 CHECKPOINT_MAX_CHARS = 8000
+# what one call may carry of places (contract 2026.48.60.41 §3): below the database's 16,000,000 characters, so the rest of the
+# call has room
+PLACES_A_CALL = 1000
+GONE_A_CALL = 10000
+PLACES_CHARS = 15000000
+PLACES_REFUSED_MAX = 3
 
 log = logging.getLogger("ds_discover")
 
@@ -80,6 +92,9 @@ log = logging.getLogger("ds_discover")
 # =====================================================================================
 # 1. Settings
 # =====================================================================================
+GROUP_FORM = re.compile(r"[a-z][a-z0-9_-]{0,39}")      # a worker group's key (the standard 2026-49-342 §1.1)
+
+
 class SettingsError(Exception):
     def __init__(self, variable, why, path=None):
         super().__init__(variable + ": " + why)
@@ -142,6 +157,12 @@ class Settings(object):
         self.service = text("DS_SERVICE", "ds_discover")
         self.address = text("DS_SERVICE_EXTERNAL_HOST", self.service)
         self.port = integer("DS_SERVICE_EXTERNAL_PORT", 5600, 1, 65535)
+        # the worker group of its machine: left out, it names none and the database gives it the first one
+        self.worker_group = text("DS_WORKER_GROUP")
+        if self.worker_group is not None:
+            self.worker_group = self.worker_group.lower()
+            if not GROUP_FORM.fullmatch(self.worker_group):
+                raise SettingsError("DS_WORKER_GROUP", "must be 1 to 40 characters: a to z, 0 to 9, - and _, a letter first")
         self.secrets_dir = text("DS_SECRETS_DIR", "/run/secrets")
 
         def repository(env_name, secret_name, default=None):
@@ -283,11 +304,13 @@ def ca_file_for(settings):
 # -------------------------------------------------------------------------------------
 # Every setting this worker knows, in the report's fixed order: (name, kind, default). Kinds: value, path,
 # connection (shown as set or not, never its value), dir_write (a folder it writes to), dirs_read (file roots),
-# file_write (a file it writes: its folder is listed), names (a file it reads names from: path, and listed in loaded).
+# file_write (a file it writes: its folder is listed), names (a file it reads names from: path, and listed in loaded),
+# group (the worker group: when it isn't set, the key the check-in answered).
 SETTINGS_SPEC = (
     ("DS_SERVICE", "value", "ds_discover"),
     ("DS_SERVICE_EXTERNAL_HOST", "value", lambda env: (env.get("DS_SERVICE") or "").strip() or "ds_discover"),
     ("DS_SERVICE_EXTERNAL_PORT", "value", "5600"),
+    ("DS_WORKER_GROUP", "group", None),
     ("DS_SECRETS_DIR", "path", "/run/secrets"),
     ("DS_DB_HOST", "connection", "the secret file repository_host"),
     ("DS_DB_PORT", "connection", "the secret file repository_port, else 5432"),
@@ -321,10 +344,11 @@ _DB_SECRET_FOR = {"DS_DB_HOST": "repository_host", "DS_DB_PORT": "repository_por
 _WHY_NOT_OFFERED = {"roots_not_mounted": "no_file_roots", "checker_missing": "driver_missing"}
 
 
-def offered_types(file_roots):
+def offered_types(file_roots, places=None):
     """[{type, offered, why}] for every type this image has a walk for, in order. A type is offered when the library
     can sign in to it here: its driver is in the image and, for a file share, DS_FILE_ROOTS is set (the standard §4).
-    The capabilities sent at check-in are the offered ones, from this same list (the standard §18.2)."""
+    The capabilities sent at check-in are the offered ones, from this same list (the standard §18.2).
+    places: whether the database takes places (contract 2026.48.60.41), which some walks need; None before it was asked."""
     out = []
     for t in sorted(WALKERS):
         try:
@@ -334,12 +358,14 @@ def offered_types(file_roots):
             why = "driver_missing"
         else:
             why = None if pre is None else _WHY_NOT_OFFERED.get(pre.code, pre.code)
+        if why is None and WALKERS[t].needs_places and places is False:
+            why = "contract_too_old"
         out.append({"type": t, "offered": why is None, "why": why})
     return out
 
 
-def walkable_types(file_roots):
-    return [r["type"] for r in offered_types(file_roots) if r["offered"]]
+def walkable_types(file_roots, places=None):
+    return [r["type"] for r in offered_types(file_roots, places) if r["offered"]]
 
 
 def loaded_walks(file_roots):
@@ -395,8 +421,9 @@ def _folder_state(path, needs):
     return True, os.access(path, mode)
 
 
-def worker_report(env=None):
-    """(document, lines): the check-in's v_report, and the log's report lines (level, text), from the same facts."""
+def worker_report(env=None, places=None, group=None):
+    """(document, lines): the check-in's v_report, and the log's report lines (level, text), from the same facts. places:
+    as in offered_types(). group: the key of the worker group the check-in answered, when there was one."""
     env = os.environ if env is None else env
 
     def raw(name, aliases=()):
@@ -420,7 +447,7 @@ def worker_report(env=None):
            "build": {"worker": __version__, "connect": dcl.__version__, "python": platform.python_version(),
                      "platform": "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine),
                      "uid": os.getuid(), "gid": os.getgid()},
-           "mode": None, "settings": [], "secrets": [], "folders": [], "reads": offered_types(roots),
+           "mode": None, "settings": [], "secrets": [], "folders": [], "reads": offered_types(roots, places),
            "loaded": loaded_walks(roots), "unknown_settings": []}
     lines = []
     line("INFO", "startup_report", worker="discover", version=__version__, connect=dcl.__version__,
@@ -434,6 +461,8 @@ def worker_report(env=None):
         value = raw(name, aliases)
         if callable(default):
             default = default(env)
+        if kind == "group":
+            value, default = value.lower() if value is not None else None, group
         if kind == "connection":
             secret = _DB_SECRET_FOR.get(name)
             if value is not None:
@@ -480,6 +509,8 @@ def worker_report(env=None):
         fields = {"type": r["type"], "offered": "yes" if r["offered"] else "no"}
         if r["why"]:
             fields["why"] = r["why"]
+        elif places is None and WALKERS[r["type"]].needs_places:
+            fields["needs"] = "contract_" + ".".join(map(str, PLACES_CONTRACT))     # looked for when the database is there
         line("INFO", "startup_reads", **fields)
     for item in doc["loaded"]:
         fields = {"kind": item["kind"], "name": item["name"], "version": item["version"] or "-", "origin": item["origin"],
@@ -714,12 +745,18 @@ REASONS = {
     "type_not_walked": ("This worker can't walk data sources of type {source_type}", ("source_type",)),
     "path_outside_root_path": ("The path {path} isn't under the data source's folder {root_path}", ("path", "root_path")),
     "access_not_readable": ("Who can open it couldn't be read: {reason}", ("reason",)),
+    "name_not_found": ("The {kind} {name}, named on the data estate, wasn't found", ("kind", "name", "more")),
+    "sites_not_named": ("This tenant may read only the sites it was given. Give each site's full address on the data estate", ()),
 }
+# another try can't change these: the queue is released as failed, which ends the run at once (contract 2026.48.60.41 §3)
+FINAL_REASONS = frozenset(("name_not_found", "sites_not_named"))
+CUT_IN_TEXT = {"name_not_found": "name"}        # what is cut when the sentence is too long; params has it whole
 
 HEALTH = {
     "idle": ("work", "Idle", ()),
     "working": ("work", "Working on the {stage} stage of run {run_id}", ("stage", "run_id")),
     "winding_down": ("work", "Finishing up on run {run_id}", ("run_id",)),
+    "waiting_for_source": ("work", "Waiting as long as the data source asked, on run {run_id}", ("run_id",)),
     "contract_missing": ("problem", "The database is missing functions this worker needs", ("missing",)),
     "starting": ("problem", "The worker is still starting", ()),
     "reconnecting": ("problem", "The worker is reconnecting to the database", ()),
@@ -728,11 +765,12 @@ HEALTH = {
                         ("setting", "step")),
     "queue_set_aside": ("problem", "A queue of run {run_id} was set aside after the database refused it or didn't "
                         "answer three times", ("run_id",)),
+    "worker_group_not_taken": ("problem", "This database can't take a worker group yet, so the worker takes no work", ()),
 }
 # the codes whose sentence is the standard's, word for word (2026-48-37 §7; queue_set_aside 2026-49-187 §8;
-# folder_unusable architect 2026-49-113, ruling 3)
+# folder_unusable architect 2026-49-113, ruling 3; worker_group_not_taken 2026-49-342 §1.2)
 HEALTH_FROM_STANDARD = {"idle", "working", "winding_down", "contract_missing", "starting", "reconnecting", "stopping",
-                        "queue_set_aside", "folder_unusable"}
+                        "queue_set_aside", "folder_unusable", "worker_group_not_taken"}
 
 
 # When each is used: for the JSON this worker keeps current and sends with each hand-off (codes_documents()).
@@ -750,11 +788,18 @@ REASONS_WHEN = {
                               "but not under the data source's root_path",
     "access_not_readable": "on an element handed in with access_unread: who can open it couldn't be read, and it is handed "
                            "in all the same. reason is a few words (permission denied, timed out), never a name or a path",
+    "name_not_found": "a release as failed, before anything is read: a name on the data estate isn't in the data source. kind is "
+                      "site, folder, drive, mailbox or group; name is the first one not found, whole; more is how many others weren't. "
+                      "The name is in the reason only, never in the log",
+    "sites_not_named": "a release as failed, before anything is read: the data estate names no site, and the tenant's "
+                       "registration may read only the sites it was given (Sites.Selected), which it can't list",
 }
 HEALTH_WHEN = {
     "idle": "holds no queue",
     "working": "holds a queue and is walking it",
     "winding_down": "told to stop, pause or cancel, or SIGTERM: handing in the buffer before letting go",
+    "waiting_for_source": "holds a queue, and the data source asked the walk to slow down: it waits as long as the source said. "
+                          "How often and for how long is in the queue's numbers, throttled and throttled_seconds",
     "contract_missing": "the contract check found functions missing or not executable. The names are in "
                         "params.missing, not in the text. Not ready",
     "starting": "checked in, and not yet ready: before the first contract check and the first read of what it holds",
@@ -770,6 +815,9 @@ HEALTH_WHEN = {
                        "database still there: the queue is let go of in the worker "
                        "and not renewed. Not ready while the database still lists the queue as this worker's; read "
                        "again every 60 seconds",
+    "worker_group_not_taken": "DS_WORKER_GROUP is set and the database's check-in has no argument for it: the worker checks in "
+                              "and sends its heartbeat, and takes no work. Looked at again at every contract check, and it "
+                              "starts work without a restart once the database can take the group",
 }
 
 
@@ -800,7 +848,12 @@ def reason(code, params=None):
     if code in REASONS:
         template, keys = REASONS[code]
         params = {k: params.get(k) for k in keys}
-        return {"code": code, "params": params, "text": _sentence(template, params)}
+        shown, cut = dict(params), CUT_IN_TEXT.get(code)
+        if cut:
+            over = len(template.format(**shown)) - 200
+            if over > 0:
+                shown[cut] = str(shown[cut])[:-(over + 1)].rstrip() + "…"
+        return {"code": code, "params": params, "text": _sentence(template, shown)}
     return {"code": code, "params": params, "text": dcl.message(code, params)}
 
 
@@ -1013,11 +1066,19 @@ CONTRACT_JOB = {
     "sys_post_discovered_objects": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_objects"),
 }
 CONTRACT_OPTIONAL = {"sys_post_worker_heartbeat": ("v_health",),
-                     "sys_post_worker_checkin": ("v_report",),                   # db 2026-48-22: the worker's report
+                     # db 2026-48-22: the worker's report; db 2026-48-39: its group
+                     "sys_post_worker_checkin": ("v_report", "v_worker_group"),
+                     "sys_post_partition_claim_next": ("v_worker_group",),
                      "sys_post_worker_report": ("v_worker_id", "v_report"),      # ... sent again when it changes
                      "sys_post_object_start": ("v_unit",),                       # db 2026-48-23: the place being walked
                      "sys_post_release_notes": ("v_worker_id", "v_hash", "v_notes"),     # db 2026-48-28
-                     "sys_post_discovered_objects": ("v_access",)}               # db 2026-48-38: who can open what
+                     "sys_post_discovered_objects": ("v_access",),               # db 2026-48-38: who can open what
+                     # db 2026-48-42: drives and mail folders, each with its marker
+                     "sys_get_discovery_places": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_places"),
+                     "sys_post_discovered_places": ("v_run_id", "v_partition_id", "v_worker_id", "v_attempt", "v_places")}
+GROUP_CALLS = frozenset(("sys_post_worker_checkin.v_worker_group", "sys_post_partition_claim_next.v_worker_group"))
+PLACES_CALLS = frozenset(fn + "." + p for fn in ("sys_get_discovery_places", "sys_post_discovered_places")
+                         for p in CONTRACT_OPTIONAL[fn])
 
 _CONTRACT_SQL = """
 select p.proname, p.proargnames, p.proargmodes, p.pronargs, has_function_privilege(p.oid, 'EXECUTE') as can_run
@@ -1060,7 +1121,7 @@ async def check_contract(db):
     optional = set()
     for fn, params in CONTRACT_OPTIONAL.items():
         for p in params:
-            if fn in found and any(p in names for names, _ in found[fn]):
+            if fn in found and any(p in names and can_run for names, can_run in found[fn]):
                 optional.add(fn + "." + p)
     return (not missing_base, not missing_base and not missing_job, missing_base + missing_job, optional)
 
@@ -1131,6 +1192,8 @@ class WalkContext(object):
         self.settings = settings
         self.reads_access = claim.reads_access      # hand in who can open each object
         self.access = None                          # what has been read of it: a read_access.AccessBook, made by the walker
+        self.places = None                          # the database's calls for places: a ClaimPlaces, or None when it has none
+        self.directory = (getattr(claim, "run_block", None) or {}).get("directory")   # what the claim says of the tenant's directory: {read, read_at}
         self._stop = stop_event
         self._handin = handin
         self._tls = threading.local()
@@ -1169,6 +1232,8 @@ class WalkContext(object):
         """Hand an element to the buffer. Parents before children: emit a container before what is in it."""
         for k in ("key", "name", "obj_type", "obj_subtype"):
             v = element.get(k)
+            if k == "obj_subtype" and v is None and element.get("obj_type") == "message":
+                continue                            # a message has none (contract 2026.48.60.41 §3)
             if not isinstance(v, str) or not v:
                 raise WalkerFault("element_without_" + k)
         self._handin.emit(element, getattr(self._tls, "unit", None))
@@ -1177,7 +1242,9 @@ class WalkContext(object):
                  host=None, parent_key=None):
         """A place found and not listable, as its element: everything whose path begins with `under` is spared."""
         r = reason(code, params or {})
-        return {"key": key, "parent_key": parent_key, "host": host or self.source_type, "path": path, "name": name,
+        if host is None and not getattr(WALKERS.get(self.source_type), "no_host", False):
+            host = self.source_type
+        return {"key": key, "parent_key": parent_key, "host": host, "path": path, "name": name,
                 "obj_type": obj_type, "obj_subtype": obj_subtype, "bytes": None, "rows": None,
                 "created_at": None, "modified_at": None, "accessed_at": None, "owners": [],
                 "to_scan": False, "source": {}, "schema": None, "metadata": {},
@@ -1194,9 +1261,19 @@ class Walker(object):
     source_type = None
     by = "unit"                 # what the checkpoint's units are: "drive_id", "schema", "path"
     default_threads = 1
+    needs_places = False        # its units are places of the database's (contract 2026.48.60.41): not offered without them
+    no_host = False             # what it hands in has no host
 
     def __init__(self, ctx):
         self.ctx = ctx
+
+    def numbers(self):
+        """Counts of its own for the queue's progress and its summary: numbers, by name."""
+        return {}
+
+    def waiting(self):
+        """Whether the data source asked it to slow down, and it is waiting as long as it was told."""
+        return False
 
     def units(self):
         raise NotImplementedError
@@ -1248,7 +1325,10 @@ class HandIn(object):
     A batch is always the front of the buffer, so a parent emitted before its child is handed in
     in the same batch or an earlier one. A unit is finished when its end has been seen and its last
     element is in a stored batch; the checkpoint is the last unit before the first unfinished one,
-    with the elements, their bytes and the files passed over up to it, so a resumed claim counts the run."""
+    with the elements, their bytes and the files passed over up to it, so a resumed claim counts the run.
+
+    What a walk has read of a place (a drive) waits here until its last element is stored, and its unit isn't finished before
+    the database has been told of it: a resumed claim would skip the unit, and nobody would tell it then."""
 
     def __init__(self, buffer_max, by, inherited_checkpoint=None):
         self.cv = threading.Condition()
@@ -1280,6 +1360,10 @@ class HandIn(object):
         self.base_left_out = 0
         self.unit_left_out = {}
         self.done_left_out = 0
+        self.places = deque()           # (the element it waits for, unit index, what was read, monotonic time added)
+        self.unit_places = {}           # unit index -> its places not told yet
+        self.directory = isinstance(inherited_checkpoint, dict) and inherited_checkpoint.get("directory") is True
+        self.numbers = None             # the walk's own counts: a function
         self.last_activity = time.monotonic()
 
     # ---- set up
@@ -1322,6 +1406,12 @@ class HandIn(object):
             else:
                 self.unit_left_out[unit_index] = self.unit_left_out.get(unit_index, 0) + n
 
+    def place_read(self, doc, unit_index):
+        """Everything of a place that is handed in has been emitted: what the database is to be told of it."""
+        with self.cv:
+            self.places.append((self.unit_last_seq.get(unit_index, 0), unit_index, doc, time.monotonic()))
+            self.unit_places[unit_index] = self.unit_places.get(unit_index, 0) + 1
+
     def unit_end(self, unit_index):
         with self.cv:
             self.unit_ended.add(unit_index)
@@ -1350,10 +1440,39 @@ class HandIn(object):
             self._advance()
             self.cv.notify_all()
 
+    def _ready(self):
+        return [p for p in self.places if p[0] <= self.stored_through]
+
+    def places_ready(self):
+        """The places whose elements are all stored, as many as one call may carry."""
+        with self.cv:
+            return self._ready()[:PLACES_A_CALL]
+
+    def places_due(self, max_age, now):
+        """Whether to tell the database of them: at once when `now`, else when there are enough or one has waited long."""
+        with self.cv:
+            ready = self._ready()
+            return bool(ready) and (now or len(ready) >= PLACES_A_CALL or time.monotonic() - ready[0][3] >= max_age
+                                    or sum(len(p[2].get("marker") or "") for p in ready) >= PLACES_CHARS)
+
+    def places_told(self, told):
+        with self.cv:
+            for p in told:
+                self.places.remove(p)
+                self.unit_places[p[1]] -= 1
+            self.last_activity = time.monotonic()
+            self._advance()
+
+    def directory_told(self):
+        with self.cv:
+            self.directory = True
+            self._mark()
+
     def _advance(self):
         while self.low_water < len(self.units):
             i = self.low_water
-            if i not in self.unit_ended or self.unit_last_seq.get(i, 0) > self.stored_through:
+            if (i not in self.unit_ended or self.unit_last_seq.get(i, 0) > self.stored_through
+                    or self.unit_places.get(i)):
                 break
             self.low_water += 1
             self.ticked.append(i)
@@ -1361,10 +1480,19 @@ class HandIn(object):
             self.done_bytes += self.unit_bytes.get(i, 0)
             self.done_left_out += self.unit_left_out.get(i, 0)
         if self.low_water > 0:
-            self.checkpoint = {"v": 1, "by": self.by, "done_through": self.units[self.low_water - 1].id,
-                               "handed_in": self.base_handed_in + self.done_objects,
-                               "bytes": self.base_bytes + self.done_bytes,
-                               "left_out": self.base_left_out + self.done_left_out}
+            self._mark()
+
+    def _mark(self):
+        """The checkpoint as things stand. Before a unit is finished there is one only when the directory was handed in: it
+        keeps what an earlier claim had reached."""
+        inherited = self.inherited.get("done_through") if self.skipped else None
+        self.checkpoint = {"v": 1, "by": self.by,
+                           "done_through": self.units[self.low_water - 1].id if self.low_water > 0 else inherited,
+                           "handed_in": self.base_handed_in + self.done_objects,
+                           "bytes": self.base_bytes + self.done_bytes,
+                           "left_out": self.base_left_out + self.done_left_out}
+        if self.directory:
+            self.checkpoint["directory"] = True
 
     def take_ticked(self):
         with self.cv:
@@ -1389,20 +1517,23 @@ class HandIn(object):
         with self.cv:
             self.abandoned = True
             self.items.clear()
+            self.places.clear()
             self.cv.notify_all()
 
     def counts(self):
         """The queue's progress, and at the end its summary: units are how far the walk has got; bytes is the sum
-        over the elements handed in; left_out counts the files and folders passed over by left_out()."""
+        over the elements handed in; left_out counts the files and folders passed over by left_out(). A walk of
+        Microsoft's cloud adds its own: how often it was asked to slow down, and for how long."""
+        own = self.numbers() if self.numbers is not None else {}
         with self.cv:
             total = self.skipped + len(self.units)
-            return {"units_total": total, "units_done": self.skipped + self.low_water,
-                    "handed_in": self.base_handed_in + self.handed_in, "bytes": self.base_bytes + self.bytes,
-                    "left_out": self.left_out + self.base_left_out + sum(self.unit_left_out.values())}
+            return dict({"units_total": total, "units_done": self.skipped + self.low_water,
+                         "handed_in": self.base_handed_in + self.handed_in, "bytes": self.base_bytes + self.bytes,
+                         "left_out": self.left_out + self.base_left_out + sum(self.unit_left_out.values())}, **own)
 
     def all_finished(self):
         with self.cv:
-            return self.low_water == len(self.units) and not self.items
+            return self.low_water == len(self.units) and not self.items and not self.places
 
 
 def resume_skip(units, checkpoint, by):
@@ -1422,6 +1553,31 @@ def resume_skip(units, checkpoint, by):
 # =====================================================================================
 FILTER_KEYS = ("scope_snapshot",)      # the claim's run block, as DB-70 builds it
 _STOP_RANK = {"sigterm": 1, "paused": 2, "stopped": 3, "cancelled": 4, "lost": 9}
+
+
+class DirectoryNotRead(Exception):
+    """The tenant's people and groups can't be read or handed in: the run goes on without them. Its text is a few words."""
+
+
+class ClaimPlaces(object):
+    """The database's calls for places, as a walk's threads use them (contract 2026.48.60.41 §3)."""
+
+    def __init__(self, claim, loop):
+        self.claim, self.loop = claim, loop
+        self.usable = True              # False once the database says that no marker of this run's may be used
+
+    def _wait(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
+
+    def markers(self, places):
+        """{place: marker} of those that have one this run may use. The others are read whole."""
+        return self._wait(self.claim.ask_markers(self, places)) if self.usable and places else {}
+
+    def read(self, place, how, marker, gone):
+        """Everything of the place that is handed in has been emitted. how: "whole" or "changes"; the marker for the next run, or
+        None; the keys that are no longer there."""
+        self.claim.handin.place_read({"place": place, "read": how, "marker": marker, "gone": list(gone)},
+                                     getattr(self.claim.walker.ctx._tls, "unit", None))
 
 
 class Claim(object):
@@ -1680,16 +1836,172 @@ class Claim(object):
             log.info("discover run=" + str(self.run_id) + " handin " + kv(
                 n=len(items), new=ans.get("new", 0), known=ans.get("known", 0), moved=ans.get("moved", 0),
                 ms=int((time.monotonic() - t0) * 1000)))
-            for n, objects, unlisted in self.handin.take_ticked():
-                total = self.handin.counts()["units_total"]
-                log.info("discover run=" + str(self.run_id) + " unit " + kv(n=n, of=total, objects=objects,
-                                                                            unlisted=unlisted))
+            self._log_ticked()
             return "stored"
         if isinstance(ans, dict) and ans.get("why") == "not_held":
             self.mark_lost("not_held")
             return "lost"
         log.error(kv(discover="handin_answer", run=self.run_id))
         raise WalkerFault("handin_answer")
+
+    def _log_ticked(self):
+        for n, objects, unlisted in self.handin.take_ticked():
+            log.info("discover run=" + str(self.run_id) + " unit " + kv(n=n, of=self.handin.counts()["units_total"],
+                                                                        objects=objects, unlisted=unlisted))
+
+    # ---- places: a drive, and the tenant's directory (contract 2026.48.60.41 §3)
+    async def ask_markers(self, places, keys):
+        """The markers of these places that this run may use. Without an answer the places are read whole."""
+        out, todo = {}, list(dict.fromkeys(keys))
+        while todo:
+            if self.lost:
+                raise WalkAbandoned()
+            if self.stop_event.is_set():
+                raise WalkStopped()
+            part = todo[:PLACES_A_CALL]
+            try:
+                ans = await self.svc.db.call("sys_get_discovery_places", timeout=HANDIN_CALL_SEC, v_run_id=self.run_id,
+                                             v_partition_id=self.partition_id, v_worker_id=self.svc.worker_id,
+                                             v_attempt=self.attempt, v_places=tuple(part))     # a list goes as JSON
+            except DbGone:
+                await self._wait_or_reconnected(2)
+                continue
+            except DbRefusal as r:
+                log.error(kv(discover="markers_refused", run=self.run_id, hint=r.hint or r.sqlstate or "-"))
+                places.usable = False
+                return out
+            if not isinstance(ans, dict) or not ans.get("held"):
+                self.mark_lost("not_held")
+                raise WalkAbandoned()
+            out.update((p["place"], p["marker"]) for p in ans.get("places") or () if p.get("marker"))
+            if not ans.get("usable"):       # none of a drive: the directory's is the tenant's, and may come all the same
+                places.usable = False
+                log.info(kv(discover="markers", run=self.run_id, usable="no", why=ans.get("why") or "-"))
+                return out
+            again = [k for k in ans.get("ask_again") or () if k not in out]
+            todo = (again if len(again) < len(part) else []) + todo[len(part):]     # one that never fits is read whole
+        return out
+
+    async def _tell(self, docs):
+        """Tell the database what was read of these places, in as many calls as it takes; again while it says there is more.
+        {unchanged, to_read, gone, calls}, or None when the queue is no longer this worker's. Raises DbGone and DbRefusal."""
+        total = {"unchanged": 0, "to_read": 0, "gone": 0, "calls": 0}
+        for call in place_calls(docs):
+            payload = await asyncio.to_thread(json.dumps, call)
+            self._check_no_secret(payload)
+            while True:
+                ans = await self.svc.db.call("sys_post_discovered_places", timeout=HANDIN_CALL_SEC, v_run_id=self.run_id,
+                                             v_partition_id=self.partition_id, v_worker_id=self.svc.worker_id,
+                                             v_attempt=self.attempt, v_places=payload)
+                total["calls"] += 1
+                if not isinstance(ans, dict) or not ans.get("held") or not ans.get("stored"):
+                    self.mark_lost("not_held")
+                    return None
+                if not ans.get("more"):
+                    break
+                self.handin.last_activity = time.monotonic()
+            for p in ans.get("places") or ():
+                for k in ("unchanged", "to_read", "gone"):
+                    total[k] += int(p.get(k) or 0)
+        return total
+
+    async def tell_places(self):
+        """The places whose elements are all stored. 'stored', 'lost' or 'retry'."""
+        ready = self.handin.places_ready()
+        if not ready:
+            return "stored"
+        try:
+            await self.renew()
+        except DbGone:
+            return "retry"
+        if self.lost:
+            return "lost"
+        docs = [p[2] for p in ready]
+        if self.access_refused:                             # read again whole next time: these files' lists aren't stored
+            docs = [dict(d, marker=None) for d in docs]
+        t0 = time.monotonic()
+        try:
+            total = await self._tell(docs)
+        except DbGone:
+            return "retry"
+        except DbRefusal as r:
+            self.refusals += 1
+            problems = sorted({str(p.get("problem")) for p in _problems(r) if isinstance(p, dict)})
+            log.error(kv(discover="places_refused", run=self.run_id, hint=r.hint or r.sqlstate or "-",
+                         problems=",".join(problems) or "-", times=self.refusals))
+            if r.hint == "places_invalid" or self.refusals >= PLACES_REFUSED_MAX:
+                raise WalkerFault("places_refused")
+            return "retry"
+        if total is None:
+            return "lost"
+        self.refusals = 0
+        self.handin.places_told(ready)
+        log.info("discover run=" + str(self.run_id) + " places " + kv(
+            n=len(docs), changes=sum(d["read"] == "changes" for d in docs), markers=sum(bool(d["marker"]) for d in docs), **total)
+            + " " + kv(ms=int((time.monotonic() - t0) * 1000)))
+        self._log_ticked()
+        return "stored"
+
+    # ---- the tenant's people and groups
+    def _reads_directory(self):
+        d = self.run_block.get("directory")
+        return (isinstance(d, dict) and d.get("read") is True and self.reads_access and self.walker.ctx.places is not None
+                and not self.handin.directory and hasattr(self.walker, "read_directory"))
+
+    def _directory_thread(self, loop):
+        """In a walk thread: the reader gives its pages one by one, each stored before the next is read."""
+        def give(access):
+            asyncio.run_coroutine_threadsafe(self._give_access(access), loop).result()
+        t0 = time.monotonic()
+        try:
+            doc, counts = self.walker.read_directory(give)
+            asyncio.run_coroutine_threadsafe(self._tell_directory(doc), loop).result()
+            log.info("discover run=" + str(self.run_id) + " directory " + kv(**counts) + " "
+                     + kv(ms=int((time.monotonic() - t0) * 1000)))
+        except WalkStopped:
+            return
+        except DirectoryNotRead as e:
+            log.warning("discover run=" + str(self.run_id) + " directory " + kv(read="no", why='"' + str(e) + '"'))
+        except (dcl.ConnectError, OutOfReach) as e:
+            self._record_fault(reason(e.code, e.params), "unreachable", e)
+        except Exception as e:
+            self._record_fault(unexpected(e), "fault", e)
+
+    async def _until_stored(self, step):
+        """One step of the directory's hand-in, until the database has answered it."""
+        backoff = 1.0
+        while True:
+            if self.lost:
+                raise WalkAbandoned()
+            if self.stop_event.is_set():
+                raise WalkStopped()
+            try:
+                return await step()
+            except DbGone:
+                await self._wait_or_reconnected(backoff)
+                backoff = min(backoff * 2, RECONNECT_MAX_SEC)
+            except DbRefusal as r:
+                problems = sorted({str(p.get("problem")) for p in _problems(r) if isinstance(p, dict)})
+                log.error(kv(discover="directory_refused", run=self.run_id, hint=r.hint or r.sqlstate or "-",
+                             problems=",".join(problems) or "-"))
+                raise DirectoryNotRead("the database refused it")
+            except WalkerFault:
+                raise DirectoryNotRead("a value in it is one of the connection's own")
+
+    async def _give_access(self, access):
+        async def step():
+            ans = await self._post("[]", access)
+            if not isinstance(ans, dict) or not ans.get("stored"):
+                self.mark_lost("not_held")
+                raise WalkAbandoned()
+        await self._until_stored(step)
+        self.walker.ctx.access.has(access)
+        self.handin.last_activity = time.monotonic()
+
+    async def _tell_directory(self, doc):
+        if await self._until_stored(lambda: self._tell([doc])) is None:
+            raise WalkAbandoned()
+        self.handin.directory_told()
 
     async def _post(self, payload, access):
         """The hand-in's one call. v_access is given only to a database that takes it."""
@@ -1733,30 +2045,32 @@ class Claim(object):
 
     async def _handin_loop(self):
         backoff = 1.0
+        stored = False                                  # a batch just was: the places it finished are told at once
         while True:
             if self.lost:
                 return
             n = self.handin.pending()
-            if n == 0 and self.threads_done:
-                for t in self.handin.take_ticked():   # units with no elements of their own
-                    log.info("discover run=" + str(self.run_id) + " unit " + kv(n=t[0], of=self.handin.counts()["units_total"],
-                                                                                objects=t[1], unlisted=t[2]))
+            places = self.handin.places_due(self.svc.s.flush_sec, stored or (n == 0 and self.threads_done))
+            if n == 0 and self.threads_done and not places:
+                self._log_ticked()                      # units with no elements of their own
                 return
             due = (n >= self.svc.s.batch or (n > 0 and self.handin.oldest_age() >= self.svc.s.flush_sec)
                    or (n > 0 and self.threads_done))
             if self.stop_deadline is not None and time.monotonic() > self.stop_deadline:
                 log.warning(kv(discover="grace_over", run=self.run_id, buffered=n))
                 return
-            if not due:
+            if not due and not places:
+                stored = False
                 await asyncio.sleep(0.2)
                 continue
             try:
-                result = await self.hand_in_once()
+                result = await (self.tell_places() if places else self.hand_in_once())
             except WalkerFault as e:
                 self._record_fault(unexpected(str(e)), "fault", e)
                 return
             if result == "lost":
                 return
+            stored = result == "stored" and not places or stored and result == "retry"
             if result == "retry":
                 log.warning(kv(discover="handin_retry", run=self.run_id, buffered=n, wait=int(backoff)))
                 await self._wait_or_reconnected(backoff)
@@ -1835,7 +2149,11 @@ class Claim(object):
                                ca_file=ca_file_for(settings), proxy=settings.proxy())
         ctx = WalkContext(self, source_type, handle, connection, scope, settings, self.stop_event,
                           self.handin, secret_keys, opener)
+        loop = asyncio.get_running_loop()
+        if self.svc.takes_places():
+            ctx.places = ClaimPlaces(self, loop)
         self.walker = walker_cls(ctx)
+        self.handin.numbers = self.walker.numbers
         handin_task = asyncio.create_task(self._handin_loop())
         try:
             try:
@@ -1853,8 +2171,11 @@ class Claim(object):
                 self.handin.set_units(units, skipped)
                 log.info(kv(discover="units", run=self.run_id, total=len(all_units), skipped=skipped,
                             attempt=self.attempt))
+                if self._reads_directory():
+                    # before the drives, so whoever their lists name is there with a name; after the data estate's names were
+                    # found, since a run that ends for one of them reads nothing
+                    await loop.run_in_executor(self.svc.executor, contextvars.copy_context().run, self._directory_thread, loop)
                 n = max(1, min(self.svc.s.threads or walker_cls.default_threads, max(1, len(units))))
-                loop = asyncio.get_running_loop()
                 state = {"lock": threading.Lock(), "next": 0, "units": units, "loop": loop,
                          "announce": n == 1 and "sys_post_object_start.v_unit" in self.svc.contract["optional"]}
                 threads = [loop.run_in_executor(self.svc.executor, contextvars.copy_context().run, self._thread_main, state)
@@ -1908,7 +2229,7 @@ class Claim(object):
         log.info(kv(discover="claimed", run=self.run_id, partition=self.partition_id, attempt=self.attempt,
                     type=source_type or "?"))
         walker_cls = WALKERS.get(source_type)
-        if walker_cls is None:
+        if walker_cls is None or walker_cls.needs_places and not self.svc.takes_places():
             return await self._finish_release("retry", reason("type_not_walked", {"source_type": source_type}))
         scope = self.filter_snapshot()
         if scope is None:
@@ -1958,7 +2279,7 @@ class Claim(object):
         if kind in ("cancelled", "stopped", "paused"):
             return await self._finish_release(kind, None)
         if self.fault is not None:
-            return await self._finish_release("retry", self.fault)
+            return await self._finish_release("failed" if self.fault["code"] in FINAL_REASONS else "retry", self.fault)
         if kind == "sigterm":
             await self._final_renew()
             self.outcome = "kept"
@@ -2016,7 +2337,7 @@ class Claim(object):
         await self._final_renew()
         if self.lost:
             return
-        if outcome == "retry":
+        if outcome in ("retry", "failed"):
             code, params, text = why["code"], why["params"], why["text"]
         else:
             code = params = text = None                       # the database writes the reason for these
@@ -2053,14 +2374,38 @@ class Claim(object):
                 return
             if ans.get("done"):
                 self.outcome = "completed"
+                own = {k: v for k, v in summary.items() if k not in ("units_total", "units_done", "handed_in", "bytes", "left_out")}
                 log.info(kv(discover="completed", run=self.run_id, handed_in=summary["handed_in"],
-                            units=summary["units_total"], bytes=summary["bytes"], left_out=summary["left_out"]))
+                            units=summary["units_total"], bytes=summary["bytes"], left_out=summary["left_out"], **own))
                 return
             if ans.get("why") == "not_held":
                 self.mark_lost("not_held")
                 return
             await asyncio.sleep(5)                           # objects_waiting / more_coming: carry on
         log.error(kv(discover="complete_refused", run=self.run_id))
+
+
+def place_calls(docs):
+    """What was read of places, as the calls that tell of it: as many places in one as the database takes, and one with more
+    keys that are gone than fit is told of again with the rest."""
+    call, gone, chars = [], 0, 0
+    for d in docs:
+        keys, at = d.get("gone") or [], 0
+        while True:
+            part = keys[at:at + GONE_A_CALL]
+            size = len(d.get("marker") or "") + sum(len(k) + 8 for k in part) + 200
+            if call and (len(call) >= PLACES_A_CALL or gone + len(part) > GONE_A_CALL or chars + size > PLACES_CHARS):
+                yield call
+                call, gone, chars = [], 0, 0
+            doc = {"place": d["place"], "read": d["read"], "marker": d.get("marker")}
+            if part:
+                doc["gone"] = part
+            call.append(doc)
+            gone, chars, at = gone + len(part), chars + size, at + len(part)
+            if at >= len(keys):
+                break
+    if call:
+        yield call
 
 
 def _problems(refusal):
@@ -2193,6 +2538,8 @@ class Service(object):
         self._folder_due = 0.0
         self.report_sent = None         # the report as the database last had it
         self.edition = None             # the contract's edition as the check-in's answer names it, as four numbers
+        self.group_key = None           # its worker group's key, as the check-in answered it
+        self.checked_in_on = None       # what the database could take at that check-in
         self.notes = release_notes_file()
         self._notes_task = None
         self._old_logs_due = 0.0
@@ -2203,7 +2550,7 @@ class Service(object):
     @property
     def ready(self):
         return (self.db.connected and self.worker_id is not None and self.contract["job"]
-                and not self.stopping and self.fatal_reason is None
+                and not self.stopping and self.fatal_reason is None and self.takes_group()
                 and self.folder_problem is None and self.set_aside is None)
 
     def ready_step(self):
@@ -2215,6 +2562,8 @@ class Service(object):
             return "contract_missing" if self.contract["checked_at"] else "checking_contract"
         if self.worker_id is None:
             return "checking_in"
+        if not self.takes_group():
+            return "worker_group_not_taken"
         if self.folder_problem is not None:
             return "folder_unusable"
         if self.set_aside is not None:
@@ -2230,6 +2579,8 @@ class Service(object):
             problem = health_item("contract_missing", {"missing": self.contract["missing"]})
         elif self.worker_id is not None and not self.db.connected:
             problem = health_item("reconnecting")
+        elif self.contract["checked_at"] and not self.takes_group():
+            problem = health_item("worker_group_not_taken")
         elif self.folder_problem is not None:
             problem = health_item("folder_unusable", self.folder_problem)
         elif self.set_aside is not None:
@@ -2241,6 +2592,8 @@ class Service(object):
             work = health_item("idle")
         elif c.stop_kind:
             work = health_item("winding_down", {"run_id": c.run_id})
+        elif c.walker is not None and c.walker.waiting():
+            work = health_item("waiting_for_source", {"run_id": c.run_id})
         else:
             work = health_item("working", {"stage": c.stage, "run_id": c.run_id})
         return {"ready": self.ready, "problem": problem, "work": work,
@@ -2251,8 +2604,8 @@ class Service(object):
         return {
             "worker": {"name": self.s.service, "id": self.worker_id, "version": __version__,
                        "connect_lib": dcl.__version__, "status": self.status_word,
-                       "started_at": self.started_at.isoformat(), "step": self.ready_step(),
-                       "types": walkable_types(self.s.file_roots)},
+                       "started_at": self.started_at.isoformat(), "step": self.ready_step(), "worker_group": self.group_key,
+                       "types": self.types()},
             "asks": self.asks, "last_ask": self.last_ask, "set_aside": self.set_aside,
             "database": {"connected": self.db.connected, "listening": False, "lock": None,
                          "edition": ".".join(map(str, self.edition)) if self.edition else None,
@@ -2264,11 +2617,24 @@ class Service(object):
 
     def capabilities(self):
         """Generated from code, and from the same list as the report's reads (the standard §6, §18.2)."""
-        return {"discover": {"types": walkable_types(self.s.file_roots)}}
+        return {"discover": {"types": self.types()}}
+
+    def types(self):
+        return walkable_types(self.s.file_roots, self.takes_places())
 
     def report(self):
-        doc, _lines = worker_report()
+        doc, _lines = worker_report(places=self.takes_places(), group=self.group_key)
         return doc
+
+    def takes_places(self):
+        """Whether the database takes places, and with them Microsoft's cloud: by its two functions, so it is known at the
+        check-in, which names the types."""
+        return PLACES_CALLS <= self.contract["optional"]
+
+    def takes_group(self):
+        """False only when this worker was given a group and the database has nowhere to put it: it must not take the first
+        group's work (the standard 2026-49-342 §1.2)."""
+        return self.s.worker_group is None or GROUP_CALLS <= self.contract["optional"]
 
     def takes_access(self):
         """Whether the database takes who can open what: by the edition its check-in named, never by trying (the standard
@@ -2282,12 +2648,12 @@ class Service(object):
     def wake(self):
         self._wake.set()
 
-    def fatal(self, why):
+    def fatal(self, why, code=1, **more):
         if self.fatal_reason is None:
             self.fatal_reason = why
-            log.error(kv(discover="fatal", why=why))
+            log.error(kv(discover="fatal", why=why, **more))
             if self._exit_hook:
-                self._exit_hook(1)
+                self._exit_hook(code)
 
     def _contract_dirty(self):
         self._contract_due = 0.0
@@ -2334,6 +2700,10 @@ class Service(object):
                     await self._check_contract()
                 if self.worker_id is None and self.contract["base"]:
                     await self._checkin()
+                elif self._database_changed() and self.claim is None and not self.claim_lock.locked() and not self.stopping:
+                    async with self.claim_lock:         # no ask for work meanwhile: a check-in lets go of what is held
+                        await self._checkin()
+                    self._reconcile_due = 0.0
                 if now >= self._heartbeat_due and self.worker_id is not None:
                     await self._heartbeat()
                 if now >= self._ping_due:
@@ -2385,6 +2755,7 @@ class Service(object):
         self._contract_due = time.monotonic() + CONTRACT_SEC
         base, job, missing, optional = await check_contract(self.db)
         changed = missing != self.contract["missing"] or self.contract["checked_at"] is None
+        took_group = self.contract["checked_at"] is None or self.takes_group()
         became_whole = job and not self.contract["job"] and self.contract["checked_at"] is not None
         self.contract.update(base=base, job=job, missing=missing, optional=optional,
                              checked_at=datetime.now(timezone.utc).isoformat())
@@ -2396,6 +2767,14 @@ class Service(object):
                 log.error(kv(discover="contract_missing", n=len(missing)) + " missing=" + ",".join(missing))
             else:
                 log.info(kv(discover="contract_ok"))
+        if took_group and base and not self.takes_group():
+            log.warning(kv(discover="worker_group_not_taken", setting="DS_WORKER_GROUP", takes_work="false"))
+
+    def _database_changed(self):
+        """Whether the database can take something else than at the last check-in, which named the types and gave the group: an
+        upgrade while the worker ran. It then checks in again, between two queues."""
+        return (self.worker_id is not None and self.contract["base"] and self.checked_in_on is not None
+                and self.contract["optional"] != self.checked_in_on)
 
     async def _checkin(self):
         """On the two base calls alone (the standard 2026-49-105 §3), with the worker's report when the database
@@ -2403,19 +2782,32 @@ class Service(object):
         params = dict(v_worker_type=WORKER_TYPE, v_worker_name=self.s.service, v_worker_version=self.version(),
                       v_address=self.s.address, v_port=self.s.port, v_capabilities=self.capabilities())
         doc = None
-        if "sys_post_worker_checkin.v_report" in self.contract["optional"]:
+        on = self.contract["optional"]
+        if "sys_post_worker_checkin.v_report" in on:
             doc = self.report()
             params["v_report"] = doc
-        ans = await self.db.call("sys_post_worker_checkin", **params)
+        if "sys_post_worker_checkin.v_worker_group" in on:
+            params["v_worker_group"] = self.s.worker_group
+        try:
+            ans = await self.db.call("sys_post_worker_checkin", **params)
+        except DbRefusal as r:
+            if r.hint == "worker_group_invalid":
+                return self.fatal("worker_group_invalid", 2, setting="DS_WORKER_GROUP")
+            raise
         self.worker_id = int(ans["worker_id"])
+        self.checked_in_on = on
+        group = (ans or {}).get("worker_group")
+        self.group_key = group.get("key") if isinstance(group, dict) else None
         self.report_sent = doc if (ans or {}).get("report") == "stored" else None
         self.edition = edition((ans or {}).get("contract"))
-        log.info(kv(discover="checked_in", worker_id=self.worker_id,
-                    types=",".join(walkable_types(self.s.file_roots)) or "-",
+        log.info(kv(discover="checked_in", worker_id=self.worker_id, worker_group=self.group_key or "-",
+                    types=",".join(self.types()) or "-",
                     report=(ans or {}).get("report") or "-", report_problem=(ans or {}).get("report_problem") or "-",
                     contract=(ans or {}).get("contract") or "-"))
         self._heartbeat_due = 0.0
         self._notes_task = asyncio.create_task(self.send_release_notes(self.worker_id))     # it never holds the worker up
+        if self.report_sent is not None:
+            await self.send_report()                # with what the check-in answered: the group's key
 
     async def send_release_notes(self, worker_id):
         """The release notes, after every check-in (the standard 2026-49-187 §1.3): their hash, and the document when the
@@ -2551,7 +2943,7 @@ class Service(object):
             log.info(kv(discover="set_aside_cleared", run=self.set_aside["run_id"]))
             self.set_aside = None
             self._heartbeat_due = 0.0
-        for h in held:
+        for h in held if self.takes_group() else ():
             if h.get("stage") != STAGE:
                 log.warning(kv(discover="held_other_stage", run=h.get("run_id"), stage=h.get("stage")))
                 continue
@@ -2603,8 +2995,10 @@ class Service(object):
                 return False
             self.asks += 1
             try:
+                group = ({"v_worker_group": self.s.worker_group}
+                         if "sys_post_partition_claim_next.v_worker_group" in self.contract["optional"] else {})
                 ans = await self.db.call("sys_post_partition_claim_next", timeout=CLAIM_CALL_SEC,
-                                         v_worker_id=self.worker_id)
+                                         v_worker_id=self.worker_id, **group)
             except DbGone:
                 # the claim may have gone through with its answer lost: read what it holds once the link is back
                 self._reconcile_due = 0.0
@@ -2816,6 +3210,8 @@ def main():
 # =====================================================================================
 import walk_directory       # noqa: E402,F401
 import walk_postgres        # noqa: E402,F401
+import walk_drives          # noqa: E402,F401
+import walk_mail            # noqa: E402,F401
 
 
 if __name__ == "__main__":

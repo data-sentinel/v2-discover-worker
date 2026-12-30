@@ -1,18 +1,20 @@
 # read_access.py - who can open an object: the readers of a file system's lists, and what is handed in
-# (architect 2026-49-319, 2026-49-320 and 2026-49-331; contract 2026.48.60.37)
+# (architect 2026-49-319, 2026-49-320, 2026-49-331 and 2026-49-399; contracts 2026.48.60.37 and .41)
 #
 # A reader turns what a source gives for one object into one form: its owner, and a tuple of lines in the order they
 # are judged. The owner is not a line of the list: it has everything by owning the object.
 #
-#   a line  (who, can, allow, inherited, stopped, part)
+#   a line  (who, can, allow, inherited, stopped, part, origin)
 #     who        "uid:1042", "gid:2001", "user:name@domain", "group:name@domain", "sid:S-1-...", "role:name",
-#                "everyone" (a file system's others, EVERYONE@, Windows' Everyone) or "public" (PostgreSQL)
+#                "everyone" (a file system's others, EVERYONE@, Windows' Everyone) or "public" (PostgreSQL). Those of
+#                Microsoft's cloud: read_access_graph.py
 #     can        the rights the line speaks of: r read, w change or delete the object, p change who may open it.
 #                All three are full, else w or p is edit, else r is read
 #     allow      True, or False for a denied line
 #     inherited  True, False, or None where the source doesn't say
 #     stopped    None, or what keeps the line from working: "folder" (one above the object is closed to them), "schema"
-#     part       None, or "columns": some of a table's columns only
+#     part       None, "columns": some of a table's columns only, or "link": a link gives it
+#     origin     None, or the path of the folder an inherited line is set on, where the source has it
 #
 # Judging a person: go down the lines that are theirs (by name, by a group they are in, everyone's) and aren't stopped.
 # For each of r, w and p, the first line that speaks of it decides. An object's owner has all three, unless a folder or a
@@ -30,12 +32,14 @@ import threading
 EVERYONE = "everyone"
 PUBLIC = "public"
 ORDER = "rwpx"
+FLAG_OF = {"columns": "some_columns", "link": "by_link"}       # a line's part, as it is handed in
 EXPAND_MAX = 200            # a group of which only some pass the folders above is written out person by person up to this
 CACHE_MAX = 100000          # distinct (owner, group, mode, list, folders) combinations remembered at once
 # what one call may carry, as agreed with the database (its note of 23 December to discovery)
 MEMBERS_A_CALL = 20000      # members of groups; a larger group comes over several calls
 WHOS_A_CALL = 20000         # people, groups and built-ins described
 LINES_A_LIST = 2000
+NAME_MAX = 400              # characters of a name, a sign-in name or an address: one longer is refused, and the call with it
 
 
 class Unreadable(Exception):
@@ -51,14 +55,18 @@ def level(can):
     return "full" if set("rwp") <= set(can) else "edit" if ("w" in can or "p" in can) else "read" if "r" in can else None
 
 
-def line(who, can, allow=True, inherited=None, stopped=None, part=None):
-    return (who, can, allow, inherited, stopped, part)
+def line(who, can, allow=True, inherited=None, stopped=None, part=None, origin=None):
+    return (who, can, allow, inherited, stopped, part, origin)
+
+
+class Part(list):
+    """Some of a group's members: there are others, who aren't known."""
 
 
 def judge(lines, ids):
     """The rights a list gives someone whose whos (themselves and every group they are in) are ids. For the tests."""
     got = {}
-    for who, can, allow, _inherited, stopped, _part in lines:
+    for who, can, allow, _inherited, stopped, _part, _origin in lines:
         if not stopped and (who in (EVERYONE, PUBLIC) or who in ids):
             for c in can:
                 got.setdefault(c, allow)
@@ -67,14 +75,16 @@ def judge(lines, ids):
 
 def line_doc(l):
     """A line as it is handed in: what the source doesn't say is left out."""
-    who, can, allow, inherited, stopped, part = l
+    who, can, allow, inherited, stopped, part, origin = l
     d = {"who": who, "can": can, "allow": allow}
     if inherited is not None:
         d["inherited"] = inherited
     if stopped is not None:
         d["stopped"] = stopped
     if part is not None:
-        d["flags"] = ["some_" + part]
+        d["flags"] = [FLAG_OF[part]]
+    if origin is not None:
+        d["from"] = origin
     return d
 
 
@@ -347,7 +357,7 @@ def narrow(owner, lines, gates, passing):
         return lines
     out, extra = [], []
     for l in lines:
-        who, can, allow, inherited, _stopped, part = l
+        who, can, allow, inherited, _stopped, part, _origin = l
         if not allow:
             out.append(l)
             continue
@@ -554,7 +564,7 @@ class Pages(object):
                 room = min(MEMBERS_A_CALL - self._members, WHOS_A_CALL - self._whos - 1)
                 part = members[at:at + room]
                 at += len(part)
-                doc = {"who": g, "known": True, "members": part}
+                doc = {"who": g, "known": "part" if isinstance(members, Part) else True, "members": part}
                 if at < len(members):
                     doc["more"] = True
                 page.setdefault("groups", []).append(doc)
@@ -572,7 +582,8 @@ class AccessBook(object):
     """What one claim has read of who can open what, and what the database already has of it. The walk's threads keep
     lists in it; the hand-in asks it what must go with a batch. A list, a person or a group goes once in a claim.
 
-    whos: describe(who) -> its document; is_group(who); members(who) -> [who] or None; open_all: [(who, can)]"""
+    whos: describe(who) -> its document; is_group(who): whether it has members to hand in here; members(who) -> [who], a Part of
+    them, or None when they aren't known; open_all: [(who, can)]"""
 
     def __init__(self, whos):
         self.whos = whos
@@ -648,6 +659,12 @@ class AccessBook(object):
                     self.not_known += not g["known"]
             if "open_all" in access:
                 self._open_all_sent = True
+
+    def has(self, access):
+        """The database has these people and groups, and the groups' members, from the directory: a list that names one needs
+        no more of it."""
+        with self._lock:
+            self._sent_whos.update(w["who"] for w in access.get("whos", ()))
 
     def numbers(self):
         """The user and group numbers handed in: {"u": {...}, "g": {...}}."""

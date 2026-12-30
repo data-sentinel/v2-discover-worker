@@ -2,6 +2,102 @@
  "format": 1,
  "versions": [
   {
+   "version": "2026.53.2",
+   "date": "2026-12-29",
+   "notes": [
+    {
+     "kind": "new",
+     "text": {
+      "en": "Discovery finds the messages of Exchange Online mailboxes, shared ones too: in all of a tenant, or only in the mailboxes, groups and mail folders named on the data estate."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A data estate can take a mailbox's messages from a day on, or up to a day. Only that much is asked of Microsoft."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "After the first run, discovery asks Microsoft only for the messages that are new, changed, moved or deleted in each mail folder."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A folder named on the data estate as Inbox, Sent Items or Deleted Items is found in every mailbox, whatever the mailbox's language."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "Who can open a message: its mailbox's owner."
+     }
+    },
+    {
+     "kind": "changed",
+     "text": {
+      "en": "When a tenant may read only the SharePoint sites it was given and none is named, the run now says to give each site's full address."
+     }
+    }
+   ]
+  },
+  {
+   "version": "2026.53.1",
+   "date": "2026-12-29",
+   "notes": [
+    {
+     "kind": "new",
+     "text": {
+      "en": "Discovery finds the files of SharePoint sites and of people's OneDrives, in all of a tenant or only in the sites, drives, groups and folders named on the data estate."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "After the first run, discovery asks Microsoft only for what changed in a library or a OneDrive. What didn't change stays in the data estate with what was read of it."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "Who can open each file in SharePoint and OneDrive: people, groups, everyone in the organization, and links, with the folder a permission comes from where it is known."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "The people and groups of a Microsoft tenant, and who is in each group, are read with a run, and then again only as they change."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A SharePoint team site shows the people its Microsoft 365 group gives. Any other SharePoint group is shown by its name, and its members aren't known."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A site, a folder, a drive or a group that is named on the data estate and isn't found ends the run at once and is named as the reason. Nothing leaves the data estate."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "When Microsoft asks discovery to slow down, the run shows how often, and for how long it waited."
+     }
+    },
+    {
+     "kind": "new",
+     "text": {
+      "en": "A worker can be placed in a worker group, so that the workers on one machine work the jobs given to that machine."
+     }
+    }
+   ]
+  },
+  {
    "version": "2026.52.1",
    "date": "2026-12-23",
    "notes": [
